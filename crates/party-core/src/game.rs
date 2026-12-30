@@ -13,6 +13,7 @@ pub struct GameActionContext<'a> {
     pub match_state: &'a mut Value,
     pub payload: &'a Value,
     pub action_id: &'a str,
+    pub database: &'a rusqlite::Connection,
     consume_once: &'a mut dyn FnMut(&str) -> Result<(), CoreError>,
 }
 
@@ -31,14 +32,50 @@ pub struct StartContext<'a> {
     pub room_id: &'a str,
     pub players: &'a [Player],
     pub settings: &'a Value,
+    pub database: &'a rusqlite::Connection,
+}
+
+/// A stable key identifies the current stage within the match. It must change
+/// on every transition, including repeated stages in different rounds.
+pub struct PhaseTimer {
+    pub key: String,
+    pub duration_ms: u64,
+}
+
+pub struct TimeoutContext<'a> {
+    pub room_id: &'a str,
+    pub players: &'a [Player],
+    pub match_state: &'a mut Value,
+    pub phase_key: &'a str,
+    pub database: &'a rusqlite::Connection,
+}
+
+/// Module persistence performed here participates in the core SQLite
+/// transaction. Do not acquire another write connection inside this hook.
+pub struct MatchEndContext<'a> {
+    pub room_id: &'a str,
+    pub match_state: &'a Value,
+    pub database: &'a rusqlite::Connection,
 }
 
 pub trait GameModule: Send + Sync {
     fn info(&self) -> GameInfo;
     fn start(&self, ctx: StartContext<'_>) -> Result<Value, CoreError>;
-    fn on_match_end(&self, room_id: &str, match_state: &Value) -> Result<(), CoreError> {
-        let _ = (room_id, match_state);
+    fn on_match_end(&self, _ctx: MatchEndContext<'_>) -> Result<(), CoreError> {
         Ok(())
+    }
+    fn validate_settings(&self, _settings: &Value) -> Result<(), CoreError> {
+        Ok(())
+    }
+    /// Default configuration displayed by the lobby and used for missing keys.
+    fn default_settings(&self) -> Value {
+        serde_json::json!({})
+    }
+    fn phase_timer(&self, _match_state: &Value) -> Option<PhaseTimer> {
+        None
+    }
+    fn on_timeout(&self, _ctx: TimeoutContext<'_>) -> Result<GameActionResult, CoreError> {
+        Err(CoreError::Game("jogo sem transicao por prazo".into()))
     }
     fn handle_action(&self, ctx: GameActionContext<'_>) -> Result<GameActionResult, CoreError>;
     fn public_state(&self, match_state: &Value, phase: &PlatformPhase) -> Value;
@@ -86,6 +123,7 @@ pub fn make_action_context<'a>(
     match_state: &'a mut Value,
     payload: &'a Value,
     action_id: &'a str,
+    database: &'a rusqlite::Connection,
     consume_once: &'a mut dyn FnMut(&str) -> Result<(), CoreError>,
 ) -> GameActionContext<'a> {
     GameActionContext {
@@ -94,6 +132,7 @@ pub fn make_action_context<'a>(
         match_state,
         payload,
         action_id,
+        database,
         consume_once,
     }
 }

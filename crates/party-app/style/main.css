@@ -140,6 +140,86 @@ pre {
   font-size: 1.4rem;
 }
 
+.resenha-settings details {
+  margin: 0.5rem 0;
+}
+
+.resenha-settings summary {
+  cursor: pointer;
+  color: #7EB6FF;
+}
+
+.resenha-config-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 0.7rem;
+  margin: 0.8rem 0;
+}
+
+.resenha-round-header {
+  text-align: center;
+  border: 1px solid #3a3442;
+  border-radius: 0.9rem;
+  padding: 0.8rem;
+  background: #1a171f;
+}
+
+.resenha-clock {
+  margin: 0.25rem 0;
+  color: #7EB6FF;
+  font-size: 2rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.resenha-question, .resenha-words {
+  font-size: 1.25rem;
+  font-weight: 650;
+}
+
+.resenha-words {
+  text-align: center;
+  color: #7EB6FF;
+}
+
+.resenha-connector { font-style: italic; margin: 0; }
+
+textarea {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  font: inherit;
+  padding: 0.75rem;
+  margin-top: 0.4rem;
+  border: 1px solid #3a3442;
+  border-radius: 0.5rem;
+  background: #1a171f;
+  color: inherit;
+}
+
+.resenha-entries {
+  display: grid;
+  gap: 0.65rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+}
+
+.resenha-entry, button.resenha-vote {
+  display: grid;
+  gap: 0.45rem;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid #3a3442;
+  background: #24202a;
+  border-radius: 0.75rem;
+  padding: 0.9rem;
+}
+.resenha-entry p { margin: 0; }
+.resenha-entry small, .resenha-vote small { color: #c8c0b4; }
+.resenha-secondary { background: #2a2430; }
+button:disabled { opacity: 0.55; cursor: not-allowed; }
+.resenha-score-row { display: flex; justify-content: space-between; gap: 0.5rem; }
+
 .question-card {
   position: relative;
   width: min(100%, 21rem);

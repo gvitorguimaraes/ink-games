@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod api;
 pub mod app;
 pub mod games;
@@ -9,6 +11,9 @@ pub mod theme;
 pub mod hub;
 #[cfg(feature = "ssr")]
 pub mod realtime;
+
+#[cfg(all(test, feature = "ssr"))]
+mod realtime_tests;
 
 #[cfg(feature = "hydrate")]
 #[wasm_bindgen::prelude::wasm_bindgen]

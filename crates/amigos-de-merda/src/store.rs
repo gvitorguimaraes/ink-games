@@ -46,10 +46,7 @@ impl QuestionStore {
             if trimmed.is_empty() {
                 continue;
             }
-            conn.execute(
-                "INSERT INTO amigos_questions (text) VALUES (?1)",
-                [trimmed],
-            )?;
+            conn.execute("INSERT INTO amigos_questions (text) VALUES (?1)", [trimmed])?;
             let id = conn.last_insert_rowid();
             out.push(Question {
                 id,
@@ -61,16 +58,19 @@ impl QuestionStore {
 
     pub fn list(&self) -> Result<Vec<Question>, StoreError> {
         let conn = self.conn.lock().expect("questions mutex");
-        let mut stmt = conn.prepare(
-            "SELECT id, text FROM amigos_questions ORDER BY id ASC",
-        )?;
+        Self::list_on(&conn)
+    }
+
+    fn list_on(conn: &Connection) -> Result<Vec<Question>, StoreError> {
+        let mut stmt = conn.prepare("SELECT id, text FROM amigos_questions ORDER BY id ASC")?;
         let rows = stmt.query_map([], |row| {
             Ok(Question {
                 id: row.get(0)?,
                 text: row.get(1)?,
             })
         })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 
     pub fn delete(&self, id: i64) -> Result<bool, StoreError> {
@@ -80,16 +80,25 @@ impl QuestionStore {
     }
 
     pub fn unused_for_room(&self, room_id: &str) -> Result<Vec<Question>, StoreError> {
-        let used = self.used_ids(room_id)?;
-        let all = self.list()?;
-        Ok(all
-            .into_iter()
-            .filter(|q| !used.contains(&q.id))
-            .collect())
+        let conn = self.conn.lock().expect("questions mutex");
+        Self::unused_for_room_on(&conn, room_id)
+    }
+
+    pub(crate) fn unused_for_room_on(
+        conn: &Connection,
+        room_id: &str,
+    ) -> Result<Vec<Question>, StoreError> {
+        let used = Self::used_ids_on(conn, room_id)?;
+        let all = Self::list_on(conn)?;
+        Ok(all.into_iter().filter(|q| !used.contains(&q.id)).collect())
     }
 
     pub fn used_ids(&self, room_id: &str) -> Result<Vec<i64>, StoreError> {
         let conn = self.conn.lock().expect("questions mutex");
+        Self::used_ids_on(&conn, room_id)
+    }
+
+    fn used_ids_on(conn: &Connection, room_id: &str) -> Result<Vec<i64>, StoreError> {
         let raw: Option<String> = conn
             .query_row(
                 "SELECT question_ids FROM amigos_room_used WHERE room_id = ?1",
@@ -101,10 +110,21 @@ impl QuestionStore {
     }
 
     pub fn append_used(&self, room_id: &str, extra: &[i64]) -> Result<(), StoreError> {
-        let previous = self.used_ids(room_id)?;
+        let mut conn = self.conn.lock().expect("questions mutex");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::append_used_on(&tx, room_id, extra)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn append_used_on(
+        conn: &Connection,
+        room_id: &str,
+        extra: &[i64],
+    ) -> Result<(), StoreError> {
+        let previous = Self::used_ids_on(conn, room_id)?;
         let merged = merge_used(&previous, extra);
         let joined = join_id_list(&merged);
-        let conn = self.conn.lock().expect("questions mutex");
         conn.execute(
             "INSERT INTO amigos_room_used (room_id, question_ids) VALUES (?1, ?2)
              ON CONFLICT(room_id) DO UPDATE SET question_ids = excluded.question_ids",

@@ -35,6 +35,9 @@ async fn main() {
         Platform::open(&database_path, modules).expect("abrir sqlite"),
     );
     let hub = Arc::new(Hub::new());
+    // The scheduler is independent of browser connections; deadlines are
+    // recovered from SQLite on the first tick after a process restart.
+    let _deadline_worker = party_app::realtime::spawn_deadline_worker(platform.clone(), hub.clone());
     let state = AppState {
         leptos_options: leptos_options.clone(),
         platform: platform.clone(),

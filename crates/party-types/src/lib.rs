@@ -57,6 +57,20 @@ pub struct PublicView {
     pub results: Option<serde_json::Value>,
     #[serde(default)]
     pub settings: serde_json::Value,
+    /// Monotonic revision of the committed room snapshot.
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub timer: Option<PhaseDeadline>,
+    #[serde(default)]
+    pub server_now_ms: i64,
+}
+
+/// Opaque ID changes every time a timed phase starts, even on match restart.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhaseDeadline {
+    pub id: String,
+    pub deadline_at_ms: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

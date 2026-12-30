@@ -5,6 +5,7 @@ members = [
     "crates/party-core",
     "crates/party-app",
     "crates/amigos-de-merda",
+    "crates/resenha",
 ]
 
 [workspace.package]

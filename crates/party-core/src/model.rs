@@ -1,4 +1,4 @@
-use party_types::PlatformPhase;
+use party_types::{PhaseDeadline, PlatformPhase};
 use serde_json::Value;
 
 #[derive(Clone, Debug)]
@@ -9,6 +9,14 @@ pub struct Room {
     pub phase: PlatformPhase,
     pub match_state: Value,
     pub settings: Value,
+    pub revision: i64,
+    pub timer: Option<RoomTimer>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RoomTimer {
+    pub phase_key: String,
+    pub deadline: PhaseDeadline,
 }
 
 #[derive(Clone, Debug)]

@@ -78,7 +78,8 @@ pub fn rounds_from_settings(settings: &Value) -> Result<u32, EngineError> {
     let rounds = settings
         .get("rounds")
         .and_then(Value::as_u64)
-        .ok_or(EngineError::InvalidRounds)? as u32;
+        .and_then(|rounds| u32::try_from(rounds).ok())
+        .ok_or(EngineError::InvalidRounds)?;
     if (MIN_ROUNDS..=MAX_ROUNDS).contains(&rounds) {
         Ok(rounds)
     } else {
@@ -393,6 +394,7 @@ mod tests {
         assert_eq!(rounds_from_settings(&json!({})).unwrap(), 10);
         assert!(rounds_from_settings(&json!({ "rounds": 9 })).is_err());
         assert!(rounds_from_settings(&json!({ "rounds": 51 })).is_err());
+        assert!(rounds_from_settings(&json!({ "rounds": 4_294_967_306_u64 })).is_err());
         assert_eq!(rounds_from_settings(&json!({ "rounds": 10 })).unwrap(), 10);
         assert_eq!(rounds_from_settings(&json!({ "rounds": 50 })).unwrap(), 50);
     }

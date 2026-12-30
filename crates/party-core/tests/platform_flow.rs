@@ -1,6 +1,6 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use party_core::{
     AvailableAction, CoreError, GameActionContext, GameActionResult, GameInfo, GameModule,
@@ -12,10 +12,7 @@ static DB_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn temp_db() -> PathBuf {
     let n = DB_SEQ.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!(
-        "party-core-{}-{n}.sqlite",
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("party-core-{}-{n}.sqlite", std::process::id()))
 }
 
 struct SecretVoteGame;
@@ -34,10 +31,7 @@ impl GameModule for SecretVoteGame {
     fn start(&self, ctx: StartContext<'_>) -> Result<Value, CoreError> {
         let mut secrets = serde_json::Map::new();
         for player in ctx.players {
-            secrets.insert(
-                player.id.clone(),
-                json!(format!("role-{}", player.id)),
-            );
+            secrets.insert(player.id.clone(), json!(format!("role-{}", player.id)));
         }
         Ok(json!({
             "secrets": secrets,
@@ -67,7 +61,10 @@ impl GameModule for SecretVoteGame {
             .and_then(Value::as_object_mut)
             .ok_or_else(|| CoreError::Game("estado inválido".into()))?
             .insert(ctx.player_id.to_string(), json!(target));
-        let votes = ctx.match_state["votes"].as_object().map(|o| o.len()).unwrap_or(0);
+        let votes = ctx.match_state["votes"]
+            .as_object()
+            .map(|o| o.len())
+            .unwrap_or(0);
         if votes >= ctx.players.len() {
             ctx.match_state["revealed"] = json!(true);
             return Ok(GameActionResult::Finished);
@@ -213,10 +210,7 @@ fn public_view_hides_secrets_and_player_view_shows_them() {
     let guest_view = p.player_view(&guest).unwrap();
     assert_ne!(host_view.game_private, guest_view.game_private);
     assert!(host_view.game_private.get("secret").is_some());
-    assert!(host_view
-        .available_actions
-        .iter()
-        .any(|a| a.id == "vote"));
+    assert!(host_view.available_actions.iter().any(|a| a.id == "vote"));
 }
 
 #[test]
@@ -230,6 +224,67 @@ fn duplicate_vote_is_rejected() {
         .submit_action(&guest, "vote", &json!({ "target_id": host_id }))
         .unwrap_err();
     assert!(matches!(err, CoreError::DuplicateAction));
+}
+
+#[test]
+fn rejected_vote_does_not_consume_confirmation_or_revision() {
+    let (p, code, host, guest) = two_players();
+    p.start_match(&host).unwrap();
+    let host_id = p.player_view(&host).unwrap().player_id;
+    let guest_id = p.player_view(&guest).unwrap().player_id;
+    let before = p.public_view(&code).unwrap();
+    // The mock game consumes "vote" before validating the target.
+    assert!(matches!(
+        p.submit_action(&guest, "vote", &json!({"target_id": guest_id})),
+        Err(CoreError::SelfTarget)
+    ));
+    assert_eq!(p.public_view(&code).unwrap().revision, before.revision);
+    let accepted = p
+        .submit_action(&guest, "vote", &json!({"target_id": host_id}))
+        .unwrap();
+    assert_eq!(accepted.public.revision, before.revision + 1);
+    assert_eq!(accepted.public.game_public["vote_count"], 1);
+}
+
+#[test]
+fn simultaneous_votes_on_two_connections_are_not_lost() {
+    let (p, path) = platform();
+    let (host, _) = p.create_room("secret-vote").unwrap();
+    let (guest, _) = p.join_room(&host.room_code).unwrap();
+    p.set_nickname(&host.token, "Host").unwrap();
+    p.set_nickname(&guest.token, "Guest").unwrap();
+    p.start_match(&host.token).unwrap();
+    let host_id = p.player_view(&host.token).unwrap().player_id;
+    let guest_id = p.player_view(&guest.token).unwrap().player_id;
+    let before = p.public_view(&host.room_code).unwrap().revision;
+    let second = reopen(&path);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (first, other) = std::thread::scope(|scope| {
+        let b = barrier.clone();
+        let a = scope.spawn(|| {
+            barrier.wait();
+            p.submit_action(&host.token, "vote", &json!({"target_id": guest_id}))
+                .unwrap()
+        });
+        let c = scope.spawn(move || {
+            b.wait();
+            second
+                .submit_action(&guest.token, "vote", &json!({"target_id": host_id}))
+                .unwrap()
+        });
+        (a.join().unwrap(), c.join().unwrap())
+    });
+    assert_ne!(first.public.revision, other.public.revision);
+    let final_view = p.public_view(&host.room_code).unwrap();
+    assert_eq!(final_view.phase, PlatformPhase::Results);
+    assert_eq!(final_view.revision, before + 2);
+    assert_eq!(
+        final_view.results.unwrap()["votes"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -277,7 +332,12 @@ fn disconnect_and_reconnect_keep_progress() {
         .iter()
         .find(|(token, _)| token == &guest)
         .unwrap();
-    assert!(guest_view.1.public.players.iter().any(|pl| !pl.connected || pl.id == host_id));
+    assert!(guest_view
+        .1
+        .public
+        .players
+        .iter()
+        .any(|pl| !pl.connected || pl.id == host_id));
     assert!(guest_view.1.game_private.get("secret").is_some());
     assert!(!guest_view
         .1

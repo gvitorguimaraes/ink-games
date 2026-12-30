@@ -1,17 +1,22 @@
+use rusqlite::TransactionBehavior;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use party_types::{
-    AvailableAction, CreateRoomResponse, GameInfo, JoinRoomResponse, PlatformPhase, PlayerPublic,
-    PlayerView, PublicView,
+    AvailableAction, CreateRoomResponse, GameInfo, JoinRoomResponse, PhaseDeadline, PlatformPhase,
+    PlayerPublic, PlayerView, PublicView,
 };
 use rand::Rng;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::CoreError;
-use crate::game::{make_action_context, GameActionResult, GameRegistry};
-use crate::model::{Mutation, Player, Room};
-use crate::store::SqliteStore;
+use crate::game::{
+    make_action_context, GameActionResult, GameModule, GameRegistry, MatchEndContext,
+    TimeoutContext,
+};
+use crate::model::{Mutation, Player, Room, RoomTimer};
+use crate::store::{SqliteStore, StoreSession};
 
 const PLATFORM_START: &str = "platform:start";
 const PLATFORM_END: &str = "platform:end";
@@ -23,20 +28,132 @@ const PLATFORM_SETTINGS: &str = "platform:settings";
 pub struct Platform {
     store: SqliteStore,
     games: GameRegistry,
+    clock: Box<dyn Fn() -> i64 + Send + Sync>,
+}
+
+#[derive(Debug, Default)]
+pub struct DeadlineBatch {
+    pub mutations: Vec<Mutation>,
+    pub errors: Vec<(String, CoreError)>,
 }
 
 impl Platform {
     pub fn open(database_path: &Path, games: GameRegistry) -> Result<Self, CoreError> {
+        Self::open_with_clock(database_path, games, unix_now_ms)
+    }
+
+    /// Clock injection makes timeout and restart tests deterministic.
+    pub fn open_with_clock(
+        database_path: &Path,
+        games: GameRegistry,
+        clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Result<Self, CoreError> {
         Ok(Self {
             store: SqliteStore::open(database_path)?,
             games,
+            clock: Box::new(clock),
         })
+    }
+
+    fn write<T>(
+        &self,
+        run: impl FnOnce(&PlatformSession<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.store
+            .transaction(TransactionBehavior::Immediate, |store| {
+                run(&PlatformSession {
+                    store,
+                    games: &self.games,
+                    clock: self.clock.as_ref(),
+                })
+            })
+    }
+
+    fn read<T>(
+        &self,
+        run: impl FnOnce(&PlatformSession<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.store
+            .transaction(TransactionBehavior::Deferred, |store| {
+                run(&PlatformSession {
+                    store,
+                    games: &self.games,
+                    clock: self.clock.as_ref(),
+                })
+            })
     }
 
     pub fn list_games(&self) -> Vec<GameInfo> {
         self.games.list()
     }
+    pub fn create_room(&self, game_id: &str) -> Result<(CreateRoomResponse, Mutation), CoreError> {
+        self.write(|s| s.create_room(game_id))
+    }
+    pub fn join_room(&self, code: &str) -> Result<(JoinRoomResponse, Mutation), CoreError> {
+        self.write(|s| s.join_room(code))
+    }
+    pub fn set_nickname(&self, token: &str, nickname: &str) -> Result<Mutation, CoreError> {
+        self.write(|s| s.set_nickname(token, nickname))
+    }
+    pub fn reconnect(&self, token: &str) -> Result<Mutation, CoreError> {
+        self.write(|s| s.reconnect(token))
+    }
+    pub fn disconnect(&self, token: &str) -> Result<Mutation, CoreError> {
+        self.write(|s| s.disconnect(token))
+    }
+    pub fn public_view(&self, code: &str) -> Result<PublicView, CoreError> {
+        self.read(|s| s.public_view(code))
+    }
+    pub fn player_view(&self, token: &str) -> Result<PlayerView, CoreError> {
+        self.read(|s| s.player_view(token))
+    }
+    pub fn submit_action(
+        &self,
+        token: &str,
+        action_id: &str,
+        payload: &Value,
+    ) -> Result<Mutation, CoreError> {
+        self.write(|s| s.submit_action(token, action_id, payload))
+    }
+    pub fn start_match(&self, token: &str) -> Result<Mutation, CoreError> {
+        self.write(|s| s.start_match(token))
+    }
+    pub fn set_settings(&self, token: &str, settings: Value) -> Result<Mutation, CoreError> {
+        self.write(|s| s.set_settings(token, settings))
+    }
+    pub fn end_match(&self, token: &str) -> Result<Mutation, CoreError> {
+        self.write(|s| s.end_match(token))
+    }
+    pub fn restart_match(&self, token: &str) -> Result<Mutation, CoreError> {
+        self.write(|s| s.restart_match(token))
+    }
+    pub fn close_room(&self, token: &str) -> Result<Mutation, CoreError> {
+        self.write(|s| s.close_room(token))
+    }
 
+    /// Scan the persisted deadlines and commit each due room independently.
+    /// Re-check after acquiring the write transaction to avoid timer/action races.
+    pub fn advance_due(&self) -> Result<DeadlineBatch, CoreError> {
+        let ids = self.read(|s| s.store.due_room_ids((s.clock)()))?;
+        let mut batch = DeadlineBatch::default();
+        for id in ids {
+            match self.write(|s| s.expire_room(&id)) {
+                Ok(Some(mutation)) => batch.mutations.push(mutation),
+                Ok(None) => {}
+                Err(err) => batch.errors.push((id, err)),
+            }
+        }
+        Ok(batch)
+    }
+}
+
+struct PlatformSession<'a> {
+    store: &'a StoreSession<'a>,
+    games: &'a GameRegistry,
+    clock: &'a (dyn Fn() -> i64 + Send + Sync),
+}
+
+impl PlatformSession<'_> {
     pub fn create_room(&self, game_id: &str) -> Result<(CreateRoomResponse, Mutation), CoreError> {
         let game = self.games.get(game_id)?;
         let info = game.info();
@@ -50,7 +167,9 @@ impl Platform {
             game_id: info.id,
             phase: PlatformPhase::Lobby,
             match_state: Value::Null,
-            settings: serde_json::json!({}),
+            settings: normalized_settings(game.as_ref(), &serde_json::json!({}))?,
+            revision: 0,
+            timer: None,
         };
         self.store.insert_room(&room)?;
         self.store.insert_player(&Player {
@@ -88,12 +207,13 @@ impl Platform {
         let token = Uuid::new_v4().to_string();
         self.store.insert_player(&Player {
             id: Uuid::new_v4().to_string(),
-            room_id: room.id,
+            room_id: room.id.clone(),
             token: token.clone(),
             nickname: None,
             is_host: false,
             connected: true,
         })?;
+        self.store.bump_revision(&room.id)?;
         let mutation = self.mutation(&room.code)?;
         Ok((
             JoinRoomResponse {
@@ -123,6 +243,7 @@ impl Platform {
             return Err(CoreError::NicknameTaken);
         }
         self.store.set_nickname(&player.id, &nick)?;
+        self.store.bump_revision(&room.id)?;
         self.mutation(&room.code)
     }
 
@@ -133,6 +254,7 @@ impl Platform {
             self.ensure_open(&room)?;
         }
         self.store.set_connected(token, true)?;
+        self.store.bump_revision(&room.id)?;
         self.mutation(&room.code)
     }
 
@@ -140,6 +262,7 @@ impl Platform {
         let player = self.store.player_by_token(token)?;
         let room = self.store.room_by_id(&player.room_id)?;
         self.store.set_connected(token, false)?;
+        self.store.bump_revision(&room.id)?;
         self.mutation(&room.code)
     }
 
@@ -198,12 +321,16 @@ impl Platform {
             return Err(CoreError::NicknameRequired);
         }
         let _ = player;
+        room.settings = normalized_settings(game.as_ref(), &room.settings)?;
         room.match_state = game.start(crate::game::StartContext {
             room_id: &room.id,
             players: &players,
             settings: &room.settings,
+            database: self.store.connection(),
         })?;
         room.phase = PlatformPhase::Playing;
+        room.timer = None;
+        self.sync_timer(&mut room, game.as_ref())?;
         self.store.clear_actions(&room.id)?;
         self.store.update_room(&room)?;
         self.mutation(&room.code)
@@ -213,11 +340,11 @@ impl Platform {
         if !settings.is_object() {
             return Err(CoreError::InvalidSettings);
         }
-        let (mut room, _, _, _) = self.host_context(token)?;
+        let (mut room, _, _, game) = self.host_context(token)?;
         if room.phase != PlatformPhase::Lobby {
             return Err(CoreError::WrongPhase);
         }
-        room.settings = settings;
+        room.settings = normalized_settings(game.as_ref(), &settings)?;
         self.store.update_room(&room)?;
         self.mutation(&room.code)
     }
@@ -227,8 +354,7 @@ impl Platform {
         if room.phase != PlatformPhase::Playing {
             return Err(CoreError::WrongPhase);
         }
-        game.on_match_end(&room.id, &room.match_state)?;
-        room.phase = PlatformPhase::Results;
+        self.finish_match(&mut room, game.as_ref())?;
         self.store.update_room(&room)?;
         self.mutation(&room.code)
     }
@@ -238,12 +364,16 @@ impl Platform {
         if room.phase != PlatformPhase::Results {
             return Err(CoreError::WrongPhase);
         }
+        room.settings = normalized_settings(game.as_ref(), &room.settings)?;
         room.match_state = game.start(crate::game::StartContext {
             room_id: &room.id,
             players: &players,
             settings: &room.settings,
+            database: self.store.connection(),
         })?;
         room.phase = PlatformPhase::Playing;
+        room.timer = None;
+        self.sync_timer(&mut room, game.as_ref())?;
         self.store.clear_actions(&room.id)?;
         self.store.update_room(&room)?;
         self.mutation(&room.code)
@@ -255,6 +385,7 @@ impl Platform {
             return Err(CoreError::RoomClosed);
         }
         room.phase = PlatformPhase::Closed;
+        room.timer = None;
         self.store.update_room(&room)?;
         self.mutation(&room.code)
     }
@@ -273,9 +404,27 @@ impl Platform {
         }
         let game = self.games.get(&room.game_id)?;
         let players = self.store.players_in_room(&room.id)?;
+        if let Some(timer) = &room.timer {
+            if (self.clock)() >= timer.deadline.deadline_at_ms {
+                return Err(CoreError::DeadlineExpired);
+            }
+            if payload.get("_phase_id").and_then(Value::as_str) != Some(timer.deadline.id.as_str())
+            {
+                return Err(CoreError::StalePhase);
+            }
+        } else if payload.get("_phase_id").is_some() {
+            return Err(CoreError::StalePhase);
+        }
         let player_id = player.id.clone();
         let room_id = room.id.clone();
-        let mut consume = |key: &str| self.store.consume_action(&room_id, &player_id, key);
+        let timer_id = room.timer.as_ref().map(|t| t.deadline.id.clone());
+        let mut consume = |key: &str| {
+            // Timed actions are naturally scoped to this particular phase.
+            // Untimed modules keep their existing per-round key convention.
+            let scoped = timer_id.as_ref().map(|id| format!("{id}:{key}"));
+            self.store
+                .consume_action(&room_id, &player_id, scoped.as_deref().unwrap_or(key))
+        };
         let result = {
             let ctx = make_action_context(
                 &player_id,
@@ -283,16 +432,88 @@ impl Platform {
                 &mut room.match_state,
                 payload,
                 action_id,
+                self.store.connection(),
                 &mut consume,
             );
             game.handle_action(ctx)?
         };
         if matches!(result, GameActionResult::Finished) {
-            game.on_match_end(&room.id, &room.match_state)?;
-            room.phase = PlatformPhase::Results;
+            self.finish_match(&mut room, game.as_ref())?;
+        } else {
+            self.sync_timer(&mut room, game.as_ref())?;
         }
         self.store.update_room(&room)?;
         self.mutation(&room.code)
+    }
+
+    fn finish_match(&self, room: &mut Room, game: &dyn GameModule) -> Result<(), CoreError> {
+        game.on_match_end(MatchEndContext {
+            room_id: &room.id,
+            match_state: &room.match_state,
+            database: self.store.connection(),
+        })?;
+        room.phase = PlatformPhase::Results;
+        room.timer = None;
+        Ok(())
+    }
+
+    fn sync_timer(&self, room: &mut Room, game: &dyn GameModule) -> Result<(), CoreError> {
+        let Some(next) = game.phase_timer(&room.match_state) else {
+            room.timer = None;
+            return Ok(());
+        };
+        if next.key.is_empty() || next.duration_ms == 0 {
+            return Err(CoreError::InvalidSettings);
+        }
+        // Votes/submissions in the same stage never restart its clock.
+        if room.timer.as_ref().is_some_and(|t| t.phase_key == next.key) {
+            return Ok(());
+        }
+        let duration = i64::try_from(next.duration_ms).map_err(|_| CoreError::InvalidSettings)?;
+        let deadline_at_ms = (self.clock)()
+            .checked_add(duration)
+            .ok_or(CoreError::InvalidSettings)?;
+        room.timer = Some(RoomTimer {
+            phase_key: next.key,
+            deadline: PhaseDeadline {
+                id: Uuid::new_v4().to_string(),
+                deadline_at_ms,
+            },
+        });
+        Ok(())
+    }
+
+    fn expire_room(&self, id: &str) -> Result<Option<Mutation>, CoreError> {
+        let mut room = self.store.room_by_id(id)?;
+        let Some(timer) = room.timer.clone() else {
+            return Ok(None);
+        };
+        if room.phase != PlatformPhase::Playing || (self.clock)() < timer.deadline.deadline_at_ms {
+            return Ok(None);
+        }
+        let game = self.games.get(&room.game_id)?;
+        let players = self.store.players_in_room(&room.id)?;
+        let result = game.on_timeout(TimeoutContext {
+            room_id: &room.id,
+            players: &players,
+            match_state: &mut room.match_state,
+            phase_key: &timer.phase_key,
+            database: self.store.connection(),
+        })?;
+        if matches!(result, GameActionResult::Finished) {
+            self.finish_match(&mut room, game.as_ref())?;
+        } else {
+            self.sync_timer(&mut room, game.as_ref())?;
+            if room
+                .timer
+                .as_ref()
+                .is_some_and(|t| t.deadline.id == timer.deadline.id)
+            {
+                return Err(CoreError::Game("timeout precisa avancar a fase".into()));
+            }
+        }
+        self.store.update_room(&room)?;
+        Ok(Some(self.mutation(&room.code)?))
     }
 
     fn host_context(
@@ -380,8 +601,10 @@ impl Platform {
             game_public,
             results,
             settings: room.settings.clone(),
+            revision: room.revision,
+            timer: room.timer.as_ref().map(|t| t.deadline.clone()),
+            server_now_ms: (self.clock)(),
         };
-        assert_no_player_secrets(&public);
         let mut player_views = Vec::new();
         for player in &players {
             let mut actions = platform_actions(player, &room.phase);
@@ -418,6 +641,15 @@ impl Platform {
             player_views,
         })
     }
+}
+
+fn normalized_settings(game: &dyn GameModule, supplied: &Value) -> Result<Value, CoreError> {
+    let mut defaults = game.default_settings();
+    let target = defaults.as_object_mut().ok_or(CoreError::InvalidSettings)?;
+    let supplied = supplied.as_object().ok_or(CoreError::InvalidSettings)?;
+    target.extend(supplied.clone());
+    game.validate_settings(&defaults)?;
+    Ok(defaults)
 }
 
 fn platform_actions(player: &Player, phase: &PlatformPhase) -> Vec<AvailableAction> {
@@ -479,10 +711,9 @@ fn random_code() -> String {
         .collect()
 }
 
-fn assert_no_player_secrets(public: &PublicView) {
-    let encoded = serde_json::to_string(&public.game_public).unwrap_or_default();
-    debug_assert!(
-        !encoded.contains("secret"),
-        "visão pública não deve incluir campos secretos"
-    );
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }

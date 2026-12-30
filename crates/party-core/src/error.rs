@@ -14,6 +14,10 @@ pub enum CoreError {
     NicknameTaken,
     #[error("ação não permitida nesta fase")]
     WrongPhase,
+    #[error("o prazo desta fase terminou")]
+    DeadlineExpired,
+    #[error("a fase foi alterada; atualize sua tela")]
+    StalePhase,
     #[error("somente o host pode fazer isso")]
     NotHost,
     #[error("ação já confirmada")]

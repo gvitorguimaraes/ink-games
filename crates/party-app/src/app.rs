@@ -18,6 +18,9 @@ use crate::games::amigos::{
 use crate::games::amigos_ui::{
     is_socios_landing, landing_shows_player_range, should_open_results, REVEAL_HOLD_MS,
 };
+use crate::games::resenha_ui::{
+    is_resenha, same_panel, ResenhaHostActions, ResenhaLobbyHost, ResenhaPlayer, ResenhaScreen,
+};
 #[cfg(not(feature = "ssr"))]
 use crate::session::ws_url;
 use crate::session::{load_token, save_token};
@@ -268,6 +271,17 @@ fn PlayerRoom() -> impl IntoView {
     let token = RwSignal::new(Option::<String>::None);
     let reveal_unlocked = RwSignal::new(Option::<i64>::None);
     let reveal_armed = RwSignal::new(Option::<i64>::None);
+    let resenha_text = RwSignal::new((String::new(), String::new()));
+    let resenha_settings = RwSignal::new(None::<resenha::Settings>);
+    let panel_view = Memo::new(move |previous: Option<&Option<PlayerView>>| {
+        let next = view.get();
+        if let (Some(Some(old)), Some(new)) = (previous, next.as_ref()) {
+            if is_resenha(&new.public.game.id) && same_panel(old, new) {
+                return Some(old.clone());
+            }
+        }
+        next
+    });
 
     Effect::new(move |_| {
         let code = params.read().get("code").unwrap_or_default();
@@ -278,7 +292,7 @@ fn PlayerRoom() -> impl IntoView {
             token.set(Some(saved.clone()));
             leptos::task::spawn_local(async move {
                 match fetch_player_view(saved).await {
-                    Ok(v) => view.set(Some(v)),
+                    Ok(v) => apply_player_view(view, v),
                     Err(err) => error.set(Some(err.to_string())),
                 }
             });
@@ -315,7 +329,7 @@ fn PlayerRoom() -> impl IntoView {
 
     view! {
         <section class="panel">
-            {move || match (token.get(), view.get()) {
+            {move || match (token.get(), panel_view.get()) {
                 (None, _) => {
                     let code = params.read().get("code").unwrap_or_default();
                     view! { <JoinExisting code=code error=error token=token view=view/> }.into_any()
@@ -331,6 +345,8 @@ fn PlayerRoom() -> impl IntoView {
                             error=error
                             view=view
                             hold_reveal=hold_reveal
+                            resenha_text=resenha_text
+                            resenha_settings=resenha_settings
                         />
                     }.into_any()
                 },
@@ -357,7 +373,7 @@ fn JoinExisting(
             let t = response.token;
             leptos::task::spawn_local(async move {
                 if let Ok(v) = fetch_player_view(t).await {
-                    view.set(Some(v));
+                    apply_player_view(view, v);
                 }
             });
         }
@@ -383,6 +399,8 @@ fn PlayerPanel(
     error: RwSignal<Option<String>>,
     view: RwSignal<Option<PlayerView>>,
     hold_reveal: bool,
+    resenha_text: RwSignal<(String, String)>,
+    resenha_settings: RwSignal<Option<resenha::Settings>>,
 ) -> AnyView {
     let code = current.public.room_code.clone();
     let screen_href = format!("/sala/{code}/tela");
@@ -413,7 +431,7 @@ fn PlayerPanel(
                 let nick = nickname.get();
                 leptos::task::spawn_local(async move {
                     match submit_player_action(tok, "platform:nickname".into(), json!({ "nickname": nick })).await {
-                        Ok(v) => { error.set(None); view.set(Some(v)); }
+                        Ok(v) => { error.set(None); apply_player_view(view, v); }
                         Err(err) => error.set(Some(err.to_string())),
                     }
                 });
@@ -448,6 +466,33 @@ fn PlayerPanel(
             </ul>
         </section>
     };
+
+    if is_resenha(&current.public.game.id) {
+        if in_lobby {
+            return view! {
+                <h1>"Resenha · Sala " {code.clone()}</h1>
+                <Show when=move || is_host>
+                    <ResenhaLobbyHost current=current.clone() token=token.clone()
+                        settings_draft=resenha_settings view=view error=error/>
+                </Show>
+                <section class="nickname-section"><h2>"Seu apelido"</h2>{nickname_form}</section>
+                {player_list}
+                <Show when=move || is_host>
+                    <p class="host-screen-link"><A href=screen_href.clone()>"Abrir tela compartilhada"</A></p>
+                </Show>
+                <Show when=move || error.get().is_some()><p class="error">{move || error.get().unwrap_or_default()}</p></Show>
+            }.into_any();
+        }
+        return view! {
+            <h1>"Resenha · Sala " {code.clone()}</h1>
+            <ResenhaPlayer current=current.clone() token=token.clone() text_draft=resenha_text view=view error=error/>
+            <Show when=move || is_host>
+                <ResenhaHostActions current=current.clone() token=token.clone() view=view error=error/>
+                <p class="host-screen-link"><A href=screen_href.clone()>"Abrir tela compartilhada"</A></p>
+            </Show>
+            <Show when=move || error.get().is_some()><p class="error">{move || error.get().unwrap_or_default()}</p></Show>
+        }.into_any();
+    }
 
     if amigos && in_lobby {
         return view! {
@@ -532,7 +577,7 @@ fn PlayerPanel(
                             let tok = tok.clone();
                             leptos::task::spawn_local(async move {
                                 match submit_player_action(tok, id, json!({})).await {
-                                    Ok(v) => { error.set(None); view.set(Some(v)); }
+                                    Ok(v) => { error.set(None); apply_player_view(view, v); }
                                     Err(err) => error.set(Some(err.to_string())),
                                 }
                             });
@@ -560,6 +605,7 @@ fn ResultsRoom() -> impl IntoView {
     let view = RwSignal::new(Option::<PlayerView>::None);
     let error = RwSignal::new(Option::<String>::None);
     let token = RwSignal::new(Option::<String>::None);
+    let resenha_text = RwSignal::new((String::new(), String::new()));
 
     Effect::new(move |_| {
         let code = params.read().get("code").unwrap_or_default();
@@ -570,7 +616,7 @@ fn ResultsRoom() -> impl IntoView {
             token.set(Some(saved.clone()));
             leptos::task::spawn_local(async move {
                 match fetch_player_view(saved).await {
-                    Ok(v) => view.set(Some(v)),
+                    Ok(v) => apply_player_view(view, v),
                     Err(err) => error.set(Some(err.to_string())),
                 }
             });
@@ -590,7 +636,8 @@ fn ResultsRoom() -> impl IntoView {
 
     Effect::new(move |_| {
         let Some(current) = view.get() else { return };
-        if is_amigos(&current.public.game.id) && !should_open_results(&current.public.phase) {
+        if (is_amigos(&current.public.game.id) || is_resenha(&current.public.game.id))
+            && !should_open_results(&current.public.phase) {
             let url = format!("/sala/{}", current.public.room_code);
             let _ = window().location().set_href(&url);
         }
@@ -605,6 +652,15 @@ fn ResultsRoom() -> impl IntoView {
                     let is_host = current.is_host;
                     let code = current.public.room_code.clone();
                     let screen_href = format!("/sala/{code}/tela");
+                    if is_resenha(&current.public.game.id) {
+                        return view! {
+                            <ResenhaPlayer current=current.clone() token=tok.clone() text_draft=resenha_text view=view error=error/>
+                            <Show when=move || is_host>
+                                <ResenhaHostActions current=current.clone() token=tok.clone() view=view error=error/>
+                                <p class="host-screen-link"><A href=screen_href.clone()>"Abrir tela compartilhada"</A></p>
+                            </Show>
+                        }.into_any();
+                    }
                     view! {
                         <AmigosResults current=current.clone()/>
                         <Show when=move || is_host>
@@ -645,7 +701,7 @@ fn GameScreen() -> impl IntoView {
         }
         leptos::task::spawn_local(async move {
             match fetch_public_view(code).await {
-                Ok(v) => view.set(Some(v)),
+                Ok(v) => apply_public_view(view, v),
                 Err(err) => error.set(Some(err.to_string())),
             }
         });
@@ -683,7 +739,9 @@ fn GameScreen() -> impl IntoView {
             {move || match view.get() {
                 None => view! { <p>"Carregando tela compartilhada..."</p> }.into_any(),
                 Some(current) => {
-                    if is_amigos(&current.game.id) {
+                    if is_resenha(&current.game.id) {
+                        view! { <ResenhaScreen current=current/> }.into_any()
+                    } else if is_amigos(&current.game.id) {
                         if should_open_results(&current.phase) {
                             view! { <AmigosScreenResults current=current/> }.into_any()
                         } else {
@@ -717,6 +775,24 @@ fn GameScreen() -> impl IntoView {
     }
 }
 
+/// HTTP action responses and WebSocket snapshots may arrive out of order.
+/// Only accept snapshots at least as recent as the one already displayed.
+pub(crate) fn apply_player_view(view: RwSignal<Option<PlayerView>>, next: PlayerView) {
+    if view.with_untracked(|current| current.as_ref().is_none_or(|v| {
+        v.public.room_code != next.public.room_code || v.public.revision <= next.public.revision
+    })) {
+        view.set(Some(next));
+    }
+}
+
+fn apply_public_view(view: RwSignal<Option<PublicView>>, next: PublicView) {
+    if view.with_untracked(|current| current.as_ref().is_none_or(|v| {
+        v.room_code != next.room_code || v.revision <= next.revision
+    })) {
+        view.set(Some(next));
+    }
+}
+
 #[cfg(not(feature = "ssr"))]
 fn connect_ws(url: String, view: RwSignal<Option<PlayerView>>, error: RwSignal<Option<String>>) {
     use wasm_bindgen::closure::Closure;
@@ -731,7 +807,7 @@ fn connect_ws(url: String, view: RwSignal<Option<PlayerView>>, error: RwSignal<O
         match serde_json::from_str::<WsServerMessage>(&text) {
             Ok(WsServerMessage::Player { view: next }) => {
                 error.set(None);
-                view.set(Some(next));
+                apply_player_view(view, next);
             }
             Ok(WsServerMessage::Error { message }) => error.set(Some(message)),
             _ => {}
@@ -759,7 +835,7 @@ fn connect_public_ws(
         match serde_json::from_str::<WsServerMessage>(&text) {
             Ok(WsServerMessage::Public { view: next }) => {
                 error.set(None);
-                view.set(Some(next));
+                apply_public_view(view, next);
             }
             Ok(WsServerMessage::Error { message }) => error.set(Some(message)),
             _ => {}

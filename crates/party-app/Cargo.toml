@@ -10,12 +10,13 @@ crate-type = ["cdylib", "rlib"]
 party-types = { path = "../party-types" }
 party-core = { path = "../party-core", optional = true }
 amigos-de-merda = { path = "../amigos-de-merda", default-features = false }
+resenha = { path = "../resenha", default-features = false }
 leptos = { version = "0.8.0" }
 leptos_router = { version = "0.8.0" }
 leptos_meta = { version = "0.8.0" }
 leptos_axum = { version = "0.8.0", optional = true }
 axum = { version = "0.8.0", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }
 tower = { version = "0.5", optional = true }
 futures-util = { version = "0.3", optional = true, features = ["sink"] }
 wasm-bindgen = { version = "0.2", optional = true }
@@ -52,6 +53,7 @@ ssr = [
     "dep:tower",
     "dep:futures-util",
     "amigos-de-merda/admin",
+    "resenha/server",
     "leptos/ssr",
     "leptos_meta/ssr",
     "leptos_router/ssr",

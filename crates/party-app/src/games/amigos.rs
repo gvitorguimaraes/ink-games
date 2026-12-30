@@ -1,3 +1,4 @@
+use crate::app::apply_player_view;
 use leptos::prelude::*;
 use party_types::{AvailableAction, PlatformPhase, PlayerPublic, PlayerView, PublicView};
 use serde_json::{json, Value};
@@ -73,7 +74,7 @@ pub fn AmigosLobbyHost(
                     let n = rounds_signal.get();
                     leptos::task::spawn_local(async move {
                         match submit_player_action(tok, "platform:settings".into(), json!({ "rounds": n })).await {
-                            Ok(v) => { error.set(None); view.set(Some(v)); }
+                            Ok(v) => { error.set(None); apply_player_view(view, v); }
                             Err(err) => error.set(Some(err.to_string())),
                         }
                     });
@@ -92,7 +93,7 @@ pub fn AmigosLobbyHost(
                             let id = id.clone();
                             leptos::task::spawn_local(async move {
                                 match submit_player_action(tok, id, json!({})).await {
-                                    Ok(v) => { error.set(None); view.set(Some(v)); }
+                                    Ok(v) => { error.set(None); apply_player_view(view, v); }
                                     Err(err) => error.set(Some(err.to_string())),
                                 }
                             });
@@ -164,7 +165,7 @@ fn host_action_button(
                 let tok = token.clone();
                 leptos::task::spawn_local(async move {
                     match submit_player_action(tok, id, json!({})).await {
-                        Ok(v) => { error.set(None); view.set(Some(v)); }
+                        Ok(v) => { error.set(None); apply_player_view(view, v); }
                         Err(err) => error.set(Some(err.to_string())),
                     }
                 });
@@ -268,7 +269,7 @@ pub fn AmigosPlayer(
                                 let target = target.clone();
                                 leptos::task::spawn_local(async move {
                                     match submit_player_action(tok, ACTION_VOTE.into(), json!({ "target_id": target })).await {
-                                        Ok(v) => { error.set(None); view.set(Some(v)); }
+                                        Ok(v) => { error.set(None); apply_player_view(view, v); }
                                         Err(err) => error.set(Some(err.to_string())),
                                     }
                                 });

@@ -11,6 +11,9 @@ pub fn game_uis() -> Vec<GameUiMeta> {
     vec![GameUiMeta {
         id: GAME_ID,
         path: GAME_PATH,
+    }, GameUiMeta {
+        id: resenha::GAME_ID,
+        path: resenha::GAME_PATH,
     }]
 }
 
@@ -32,5 +35,6 @@ pub fn game_modules(
     let store = game.store();
     let mut games = GameRegistry::new();
     games.register(Arc::new(game));
+    games.register(Arc::new(resenha::demo::preview_module()));
     (games, store)
 }

@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use party_core::Player;
 use party_core::{
     AvailableAction, CoreError, GameActionContext, GameActionResult, GameInfo, GameModule,
-    PlatformPhase, StartContext,
+    MatchEndContext, PlatformPhase, StartContext,
 };
-use party_core::Player;
 use rand::seq::SliceRandom;
 use serde_json::Value;
 
@@ -23,7 +23,8 @@ pub struct AmigosDeMerda {
 
 impl AmigosDeMerda {
     pub fn new(database_path: PathBuf) -> Result<Self, CoreError> {
-        let store = QuestionStore::open(&database_path).map_err(|err| CoreError::Game(err.to_string()))?;
+        let store =
+            QuestionStore::open(&database_path).map_err(|err| CoreError::Game(err.to_string()))?;
         Ok(Self {
             store: Arc::new(store),
         })
@@ -33,10 +34,13 @@ impl AmigosDeMerda {
         self.store.clone()
     }
 
-    fn pick_question(&self, room_id: &str, extra_exclude: &[i64]) -> Result<Question, CoreError> {
-        let mut unused = self
-            .store
-            .unused_for_room(room_id)
+    fn pick_question(
+        &self,
+        database: &rusqlite::Connection,
+        room_id: &str,
+        extra_exclude: &[i64],
+    ) -> Result<Question, CoreError> {
+        let mut unused = QuestionStore::unused_for_room_on(database, room_id)
             .map_err(|err| CoreError::Game(err.to_string()))?;
         unused.retain(|q| !extra_exclude.contains(&q.id));
         unused.shuffle(&mut rand::thread_rng());
@@ -58,18 +62,25 @@ impl GameModule for AmigosDeMerda {
         }
     }
 
+    fn validate_settings(&self, settings: &Value) -> Result<(), CoreError> {
+        rounds_from_settings(settings).map_err(map_engine)?;
+        Ok(())
+    }
+
+    fn default_settings(&self) -> Value {
+        serde_json::json!({"rounds": crate::engine::DEFAULT_ROUNDS})
+    }
+
     fn start(&self, ctx: StartContext<'_>) -> Result<Value, CoreError> {
         let rounds = rounds_from_settings(ctx.settings).map_err(map_engine)?;
-        let unused = self
-            .store
-            .unused_for_room(ctx.room_id)
+        let unused = QuestionStore::unused_for_room_on(ctx.database, ctx.room_id)
             .map_err(|err| CoreError::Game(err.to_string()))?;
         if unused.len() < rounds as usize {
             return Err(CoreError::Game(
                 "perguntas insuficientes para as rodadas escolhidas".into(),
             ));
         }
-        let question = self.pick_question(ctx.room_id, &[])?;
+        let question = self.pick_question(ctx.database, ctx.room_id, &[])?;
         let ids = player_ids(ctx.players);
         let host_id = ctx
             .players
@@ -81,14 +92,13 @@ impl GameModule for AmigosDeMerda {
         Ok(to_value(&state))
     }
 
-    fn on_match_end(&self, room_id: &str, match_state: &Value) -> Result<(), CoreError> {
-        if match_state.is_null() {
+    fn on_match_end(&self, ctx: MatchEndContext<'_>) -> Result<(), CoreError> {
+        if ctx.match_state.is_null() {
             return Ok(());
         }
-        let state = parse_state(match_state).map_err(map_engine)?;
+        let state = parse_state(ctx.match_state).map_err(map_engine)?;
         let ids = used_ids_for_history(&state);
-        self.store
-            .append_used(room_id, &ids)
+        QuestionStore::append_used_on(ctx.database, ctx.room_id, &ids)
             .map_err(|err| CoreError::Game(err.to_string()))?;
         Ok(())
     }
@@ -133,7 +143,7 @@ impl GameModule for AmigosDeMerda {
                 let next = if state.round_index >= state.rounds_total {
                     None
                 } else {
-                    match self.pick_question(room_id, &state.used_in_match) {
+                    match self.pick_question(ctx.database, room_id, &state.used_in_match) {
                         Ok(q) => Some(q),
                         Err(_) => None,
                     }
