@@ -150,7 +150,12 @@ fn two_players() -> (Platform, String, String, String) {
 fn create_room_makes_host() {
     let (p, _) = platform();
     let (created, mutation) = p.create_room("secret-vote").unwrap();
-    assert_eq!(created.room_code.len(), 6);
+    assert_eq!(created.room_code.len(), 3);
+    assert!(created
+        .room_code
+        .chars()
+        .all(|c| c.is_ascii_uppercase() && c != 'I' && c != 'O'));
+    assert!(created.room_code.chars().all(|c| !c.is_ascii_digit()));
     assert_eq!(mutation.public.phase, PlatformPhase::Lobby);
     assert_eq!(mutation.public.players.len(), 1);
     assert!(mutation.public.players[0].is_host);

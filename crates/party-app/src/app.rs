@@ -16,7 +16,8 @@ use crate::games::amigos::{
     AmigosPlayer, AmigosResults, AmigosScreen, AmigosScreenResults,
 };
 use crate::games::amigos_ui::{
-    is_socios_landing, landing_shows_player_range, should_open_results, REVEAL_HOLD_MS,
+    is_socios_landing, landing_shows_player_range, nickname_confirmed_message, should_open_results,
+    REVEAL_HOLD_MS,
 };
 use crate::games::resenha_ui::{
     is_resenha, same_panel, ResenhaHostActions, ResenhaLobbyHost, ResenhaPlayer, ResenhaScreen,
@@ -194,7 +195,7 @@ fn GameLanding() -> impl IntoView {
                                                 "Código da sala"
                                                 <input
                                                     type="text"
-                                                    maxlength="6"
+                                                    maxlength="3"
                                                     prop:value=move || join_code.get()
                                                     on:input=move |ev| join_code.set(event_target_value(&ev))
                                                 />
@@ -242,7 +243,7 @@ fn GameLanding() -> impl IntoView {
                                             "Código da sala"
                                             <input
                                                 type="text"
-                                                maxlength="6"
+                                                maxlength="3"
                                                 prop:value=move || join_code.get()
                                                 on:input=move |ev| join_code.set(event_target_value(&ev))
                                             />
@@ -268,11 +269,15 @@ fn PlayerRoom() -> impl IntoView {
     let view = RwSignal::new(Option::<PlayerView>::None);
     let error = RwSignal::new(Option::<String>::None);
     let nickname = RwSignal::new(String::new());
+    let nickname_ok = RwSignal::new(false);
     let token = RwSignal::new(Option::<String>::None);
     let reveal_unlocked = RwSignal::new(Option::<i64>::None);
     let reveal_armed = RwSignal::new(Option::<i64>::None);
     let resenha_text = RwSignal::new((String::new(), String::new()));
     let resenha_settings = RwSignal::new(None::<resenha::Settings>);
+    let standings_open = RwSignal::new(false);
+    let scored_open = RwSignal::new(false);
+    let last_scroll_key = RwSignal::new(Option::<String>::None);
     let panel_view = Memo::new(move |previous: Option<&Option<PlayerView>>| {
         let next = view.get();
         if let (Some(Some(old)), Some(new)) = (previous, next.as_ref()) {
@@ -342,11 +347,15 @@ fn PlayerRoom() -> impl IntoView {
                             current=current
                             token=tok
                             nickname=nickname
+                            nickname_ok=nickname_ok
                             error=error
                             view=view
                             hold_reveal=hold_reveal
                             resenha_text=resenha_text
                             resenha_settings=resenha_settings
+                            standings_open=standings_open
+                            scored_open=scored_open
+                            last_scroll_key=last_scroll_key
                         />
                     }.into_any()
                 },
@@ -396,11 +405,15 @@ fn PlayerPanel(
     current: PlayerView,
     token: String,
     nickname: RwSignal<String>,
+    nickname_ok: RwSignal<bool>,
     error: RwSignal<Option<String>>,
     view: RwSignal<Option<PlayerView>>,
     hold_reveal: bool,
     resenha_text: RwSignal<(String, String)>,
     resenha_settings: RwSignal<Option<resenha::Settings>>,
+    standings_open: RwSignal<bool>,
+    scored_open: RwSignal<bool>,
+    last_scroll_key: RwSignal<Option<String>>,
 ) -> AnyView {
     let code = current.public.room_code.clone();
     let screen_href = format!("/sala/{code}/tela");
@@ -429,10 +442,18 @@ fn PlayerPanel(
                 ev.prevent_default();
                 let tok = token_for_nick.clone();
                 let nick = nickname.get();
+                nickname_ok.set(false);
                 leptos::task::spawn_local(async move {
                     match submit_player_action(tok, "platform:nickname".into(), json!({ "nickname": nick })).await {
-                        Ok(v) => { error.set(None); apply_player_view(view, v); }
-                        Err(err) => error.set(Some(err.to_string())),
+                        Ok(v) => {
+                            error.set(None);
+                            nickname_ok.set(true);
+                            apply_player_view(view, v);
+                        }
+                        Err(err) => {
+                            nickname_ok.set(false);
+                            error.set(Some(err.to_string()));
+                        }
                     }
                 });
             }
@@ -509,6 +530,9 @@ fn PlayerPanel(
                 <h2>"Seu apelido"</h2>
                 {nickname_form}
             </section>
+            <Show when=move || nickname_ok.get()>
+                <p class="snackbar" role="status">{nickname_confirmed_message()}</p>
+            </Show>
             {player_list}
             <Show when=move || is_host>
                 <p class="host-screen-link">
@@ -531,6 +555,9 @@ fn PlayerPanel(
                 view=view
                 error=error
                 hold_reveal=hold_reveal
+                standings_open=standings_open
+                scored_open=scored_open
+                last_scroll_key=last_scroll_key
             />
             <Show when=move || is_host>
                 <AmigosHostManage

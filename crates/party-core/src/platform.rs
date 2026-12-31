@@ -704,9 +704,9 @@ fn normalize_nickname(raw: &str) -> Result<String, CoreError> {
 }
 
 fn random_code() -> String {
-    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
     let mut rng = rand::thread_rng();
-    (0..6)
+    (0..3)
         .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
         .collect()
 }

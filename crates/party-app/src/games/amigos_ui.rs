@@ -132,6 +132,43 @@ pub fn host_action_class(action_id: &str) -> &'static str {
     }
 }
 
+pub fn nickname_confirmed_message() -> &'static str {
+    "Apelido confirmado."
+}
+
+pub fn match_scroll_target(
+    show_card: bool,
+    hold_reveal: bool,
+    stage: &str,
+) -> Option<&'static str> {
+    if show_card {
+        Some("question-card")
+    } else if !hold_reveal && stage == "reveal" {
+        Some("round-results")
+    } else {
+        None
+    }
+}
+
+pub fn match_scroll_key(
+    show_card: bool,
+    hold_reveal: bool,
+    stage: &str,
+    round: u64,
+) -> Option<String> {
+    match_scroll_target(show_card, hold_reveal, stage).map(|target| format!("{target}-{round}"))
+}
+
+pub fn round_result_order(players: &[PlayerPublic], tally: &Value) -> Vec<PlayerPublic> {
+    let mut rows = players.to_vec();
+    rows.sort_by(|a, b| {
+        let votes_a = tally.get(&a.id).and_then(Value::as_u64).unwrap_or(0);
+        let votes_b = tally.get(&b.id).and_then(Value::as_u64).unwrap_or(0);
+        votes_b.cmp(&votes_a)
+    });
+    rows
+}
+
 pub fn scored_question_lines(game_private: &Value) -> Vec<String> {
     game_private
         .get("scored_questions")
@@ -348,6 +385,8 @@ mod tests {
         let socios_block = landing.split("} else {").next().unwrap();
         assert!(!socios_block.contains("jogadores"));
         assert!(!socios_block.contains("min_players"));
+        assert!(socios_block.contains("maxlength=\"3\""));
+        assert!(!socios_block.contains("maxlength=\"6\""));
     }
 
     #[test]
@@ -377,5 +416,99 @@ mod tests {
             scored_question_lines(&private),
             vec!["Rodada 1: Quem some na festa?"]
         );
+    }
+
+    #[test]
+    fn nickname_success_message_is_visible_copy() {
+        assert_eq!(nickname_confirmed_message(), "Apelido confirmado.");
+        let src = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/app.rs"),
+        )
+        .unwrap();
+        assert!(src.contains("nickname_confirmed_message()"));
+        assert!(src.contains("nickname_ok.set(true)"));
+        assert!(src.contains("nickname_ok.set(false)"));
+        assert!(src.contains("class=\"snackbar\""));
+    }
+
+    #[test]
+    fn match_sections_start_collapsed_on_player_screen() {
+        let src = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/games/amigos.rs"),
+        )
+        .unwrap();
+        assert!(src.contains("standings_open"));
+        assert!(src.contains("scored_open"));
+        assert!(src.contains("dropdown-toggle"));
+        let screen = src.split("pub fn AmigosScreen").nth(1).unwrap();
+        let screen = screen.split("pub fn AmigosScreenResults").next().unwrap();
+        assert!(!screen.contains("dropdown-toggle"));
+        let results = src.split("pub fn AmigosResults").nth(1).unwrap();
+        let results = results.split("fn ScoredQuestions").next().unwrap();
+        assert!(!results.contains("dropdown-toggle"));
+    }
+
+    #[test]
+    fn player_scrolls_to_results_and_new_card() {
+        assert_eq!(
+            match_scroll_target(true, false, "voting"),
+            Some("question-card")
+        );
+        assert_eq!(match_scroll_target(false, true, "reveal"), None);
+        assert_eq!(
+            match_scroll_target(false, false, "reveal"),
+            Some("round-results")
+        );
+        assert_eq!(
+            match_scroll_key(true, false, "voting", 2).as_deref(),
+            Some("question-card-2")
+        );
+        assert_eq!(
+            match_scroll_key(false, false, "reveal", 2).as_deref(),
+            Some("round-results-2")
+        );
+        let src = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/games/amigos.rs"),
+        )
+        .unwrap();
+        assert!(src.contains("scroll_into_view"));
+        assert!(src.contains("id=\"question-card\"") || src.contains("id=\"question-card\""));
+        assert!(src.contains("question-card"));
+        assert!(src.contains("round-results"));
+    }
+
+    #[test]
+    fn round_results_sort_most_voted_first() {
+        let players = vec![player("a", "Ana"), player("b", "Bia"), player("c", "Caio")];
+        let tally = json!({ "a": 1, "b": 3, "c": 0 });
+        let ordered = round_result_order(&players, &tally);
+        assert_eq!(
+            ordered.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a", "c"]
+        );
+        let tied = json!({ "a": 2, "b": 2, "c": 1 });
+        let ordered = round_result_order(&players, &tied);
+        assert_eq!(
+            ordered.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        let src = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/games/amigos.rs"),
+        )
+        .unwrap();
+        assert!(src.contains("round_result_order"));
+        assert_eq!(src.matches("round_result_order").count(), 2);
+    }
+
+    #[test]
+    fn usability_css_covers_snackbar_and_dropdown() {
+        let css = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("style/main.css"),
+        )
+        .unwrap();
+        assert!(css.contains(".snackbar"));
+        assert!(css.contains(".dropdown-toggle"));
+        assert!(css.contains("#121015"));
+        assert!(css.contains("#175daf"));
     }
 }
