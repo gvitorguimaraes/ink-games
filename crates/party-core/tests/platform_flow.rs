@@ -1,6 +1,6 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use party_core::{
     AvailableAction, CoreError, GameActionContext, GameActionResult, GameInfo, GameModule,
@@ -12,10 +12,7 @@ static DB_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn temp_db() -> PathBuf {
     let n = DB_SEQ.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!(
-        "party-core-{}-{n}.sqlite",
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("party-core-{}-{n}.sqlite", std::process::id()))
 }
 
 struct SecretVoteGame;
@@ -34,10 +31,7 @@ impl GameModule for SecretVoteGame {
     fn start(&self, ctx: StartContext<'_>) -> Result<Value, CoreError> {
         let mut secrets = serde_json::Map::new();
         for player in ctx.players {
-            secrets.insert(
-                player.id.clone(),
-                json!(format!("role-{}", player.id)),
-            );
+            secrets.insert(player.id.clone(), json!(format!("role-{}", player.id)));
         }
         Ok(json!({
             "secrets": secrets,
@@ -67,7 +61,10 @@ impl GameModule for SecretVoteGame {
             .and_then(Value::as_object_mut)
             .ok_or_else(|| CoreError::Game("estado inválido".into()))?
             .insert(ctx.player_id.to_string(), json!(target));
-        let votes = ctx.match_state["votes"].as_object().map(|o| o.len()).unwrap_or(0);
+        let votes = ctx.match_state["votes"]
+            .as_object()
+            .map(|o| o.len())
+            .unwrap_or(0);
         if votes >= ctx.players.len() {
             ctx.match_state["revealed"] = json!(true);
             return Ok(GameActionResult::Finished);
@@ -153,7 +150,12 @@ fn two_players() -> (Platform, String, String, String) {
 fn create_room_makes_host() {
     let (p, _) = platform();
     let (created, mutation) = p.create_room("secret-vote").unwrap();
-    assert_eq!(created.room_code.len(), 6);
+    assert_eq!(created.room_code.len(), 3);
+    assert!(created
+        .room_code
+        .chars()
+        .all(|c| c.is_ascii_uppercase() && c != 'I' && c != 'O'));
+    assert!(created.room_code.chars().all(|c| !c.is_ascii_digit()));
     assert_eq!(mutation.public.phase, PlatformPhase::Lobby);
     assert_eq!(mutation.public.players.len(), 1);
     assert!(mutation.public.players[0].is_host);
@@ -213,10 +215,7 @@ fn public_view_hides_secrets_and_player_view_shows_them() {
     let guest_view = p.player_view(&guest).unwrap();
     assert_ne!(host_view.game_private, guest_view.game_private);
     assert!(host_view.game_private.get("secret").is_some());
-    assert!(host_view
-        .available_actions
-        .iter()
-        .any(|a| a.id == "vote"));
+    assert!(host_view.available_actions.iter().any(|a| a.id == "vote"));
 }
 
 #[test]
@@ -277,7 +276,12 @@ fn disconnect_and_reconnect_keep_progress() {
         .iter()
         .find(|(token, _)| token == &guest)
         .unwrap();
-    assert!(guest_view.1.public.players.iter().any(|pl| !pl.connected || pl.id == host_id));
+    assert!(guest_view
+        .1
+        .public
+        .players
+        .iter()
+        .any(|pl| !pl.connected || pl.id == host_id));
     assert!(guest_view.1.game_private.get("secret").is_some());
     assert!(!guest_view
         .1
