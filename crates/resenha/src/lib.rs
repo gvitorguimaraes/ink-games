@@ -8,12 +8,13 @@ pub const GAME_PATH: &str = "resenha";
 pub const MIN_PLAYERS: u32 = 3;
 pub const MAX_PLAYERS: u32 = 16;
 pub const ACTION_ANSWER: &str = "resenha:answer";
+pub const ACTION_DRAFT: &str = "resenha:draft";
 pub const ACTION_CONTINUE: &str = "resenha:continue";
 pub const ACTION_VOTE: &str = "resenha:vote";
 pub const ACTION_SKIP: &str = "resenha:skip";
 
 #[cfg(feature = "server")]
-pub mod demo;
+pub mod catalog;
 #[cfg(feature = "server")]
 pub mod engine;
 #[cfg(feature = "server")]

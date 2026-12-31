@@ -1,6 +1,8 @@
 use leptos::prelude::*;
 use party_types::{PlatformPhase, PlayerPublic, PlayerView, PublicView};
-use resenha::{Settings, ACTION_ANSWER, ACTION_CONTINUE, ACTION_SKIP, ACTION_VOTE, SCORE_SCALE};
+use resenha::{
+    Settings, ACTION_ANSWER, ACTION_CONTINUE, ACTION_DRAFT, ACTION_SKIP, ACTION_VOTE, SCORE_SCALE,
+};
 use serde_json::{json, Value};
 
 use crate::{api::submit_player_action, app::apply_player_view};
@@ -9,8 +11,36 @@ pub fn is_resenha(id: &str) -> bool {
     id == resenha::GAME_ID
 }
 
+/// Kept in the room owner, not in the frequently refreshed player panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextDraft {
+    phase_id: String,
+    sequence: u64,
+    text: String,
+}
+
+impl TextDraft {
+    fn restore(phase_id: &str, private: &Value, local: Self) -> Self {
+        let acknowledged = private["draft"]["sequence"].as_u64().unwrap_or(0);
+        if local.phase_id == phase_id && local.sequence >= acknowledged {
+            local
+        } else {
+            Self {
+                phase_id: phase_id.to_owned(),
+                sequence: acknowledged,
+                text: private["draft"]["text"].as_str().unwrap_or("").to_owned(),
+            }
+        }
+    }
+
+    fn replace(&mut self, text: String, acknowledged: u64) {
+        self.sequence = self.sequence.max(acknowledged).saturating_add(1);
+        self.text = text;
+    }
+}
+
 /// Keep the active text field mounted when only another player's progress
-/// or the view revision changes. The authoritative view is still updated.
+/// or an autosaved draft changes. The authoritative view is still updated.
 pub fn same_panel(old: &PlayerView, new: &PlayerView) -> bool {
     let mut old = old.clone();
     let mut new = new.clone();
@@ -20,8 +50,77 @@ pub fn same_panel(old: &PlayerView, new: &PlayerView) -> bool {
         if let Some(data) = view.public.game_public.as_object_mut() {
             data.remove("submitted");
         }
+        if let Some(data) = view.game_private.as_object_mut() {
+            data.remove("draft");
+        }
     }
     old == new
+}
+
+/// Don't rebuild the shared display (and its clock) for a private draft save.
+pub fn same_screen(old: &PublicView, new: &PublicView) -> bool {
+    let mut old = old.clone();
+    let mut new = new.clone();
+    for view in [&mut old, &mut new] {
+        view.revision = 0;
+        view.server_now_ms = 0;
+    }
+    old == new
+}
+
+#[cfg(not(feature = "ssr"))]
+fn flush_draft(
+    token: &str,
+    phase_id: &str,
+    draft: RwSignal<TextDraft>,
+    view: RwSignal<Option<PlayerView>>,
+    last_attempt: RwSignal<(u64, f64)>,
+    urgent: bool,
+) {
+    let local = draft.get_untracked();
+    if local.phase_id != phase_id || local.sequence == 0 {
+        return;
+    }
+    let pending = view.with_untracked(|current| {
+        current.as_ref().is_some_and(|current| {
+            current
+                .public
+                .timer
+                .as_ref()
+                .is_some_and(|timer| timer.id == phase_id)
+                && current
+                    .available_actions
+                    .iter()
+                    .any(|action| action.id == ACTION_DRAFT)
+                && local.sequence
+                    > current.game_private["draft"]["sequence"]
+                        .as_u64()
+                        .unwrap_or(0)
+        })
+    });
+    if !pending {
+        return;
+    }
+    let now = js_sys::Date::now();
+    let (sent_sequence, sent_at) = last_attempt.get_untracked();
+    let elapsed = now - sent_at;
+    // Coalesce frequent keystrokes, retry an unacknowledged version, and
+    // flush every last-second edit without waiting for the interval.
+    if (sent_sequence == local.sequence && elapsed < 750.0)
+        || (sent_sequence != local.sequence && !urgent && elapsed < 180.0)
+    {
+        return;
+    }
+    last_attempt.set((local.sequence, now));
+    let token = token.to_owned();
+    let payload = json!({"_phase_id":phase_id,"sequence":local.sequence,"text":local.text});
+    leptos::task::spawn_local(async move {
+        // Expiration and manual submission can race with a draft request.
+        // The server rejects it; the phase snapshot remains authoritative.
+        if let Ok(next) = submit_player_action(token, ACTION_DRAFT.into(), payload).await {
+            apply_player_view(view, next);
+        }
+    });
 }
 
 fn send(
@@ -138,7 +237,6 @@ pub fn ResenhaLobbyHost(
                 if !s.is_valid() { return "Confira os limites das configurações.".into(); }
                 format!("{} especiais · até {} min", s.special_count(players), s.max_duration_seconds(players).div_ceil(60))
             }}</p>
-            <p class="meta">"Catálogo provisório de teste."</p>
             <button type="button" disabled=move || !draft.get().unwrap_or_else(|| validation_default.clone()).is_valid() on:click=move |_| {
                 let selected = draft.get_untracked().unwrap_or_else(|| save_default.clone());
                 send(save_token.clone(), "platform:settings".into(), json!(selected), view, error);
@@ -320,7 +418,7 @@ fn RevealedEntries(current: PublicView) -> impl IntoView {
 pub fn ResenhaPlayer(
     current: PlayerView,
     token: String,
-    text_draft: RwSignal<(String, String)>,
+    text_draft: RwSignal<TextDraft>,
     view: RwSignal<Option<PlayerView>>,
     error: RwSignal<Option<String>>,
 ) -> AnyView {
@@ -386,32 +484,101 @@ pub fn ResenhaPlayer(
             };
             let connector = stage == "because_start";
             let max = data["max_chars"].as_u64().unwrap_or(300) as usize;
-            let draft_key = phase_id.clone();
-            let input_key = phase_id.clone();
-            let count_key = phase_id.clone();
-            let submit_key = phase_id.clone();
             let submit = send_action.clone();
             if available(action) {
+                let restored = TextDraft::restore(
+                    &phase_id,
+                    &current.game_private,
+                    text_draft.get_untracked(),
+                );
+                if restored != text_draft.get_untracked() {
+                    text_draft.set(restored);
+                }
+                let input_key = phase_id.clone();
+                let submit_key = phase_id.clone();
+                let draft_key = phase_id.clone();
+                let count_key = phase_id.clone();
+                let sync_key = phase_id.clone();
+                let sync_token = token.clone();
+                let autosave = {
+                    #[cfg(not(feature = "ssr"))]
+                    let (last_attempt, started_at, initial_remaining) = (
+                        RwSignal::new((0u64, 0.0f64)),
+                        js_sys::Date::now(),
+                        current
+                            .public
+                            .timer
+                            .as_ref()
+                            .map(|t| t.deadline_at_ms - current.public.server_now_ms)
+                            .unwrap_or(0),
+                    );
+                    move || {
+                        #[cfg(not(feature = "ssr"))]
+                        {
+                            let remaining =
+                                initial_remaining as f64 - (js_sys::Date::now() - started_at);
+                            if remaining > 0.0 {
+                                flush_draft(
+                                    &sync_token,
+                                    &sync_key,
+                                    text_draft,
+                                    view,
+                                    last_attempt,
+                                    remaining <= 1500.0,
+                                );
+                            }
+                        }
+                        #[cfg(feature = "ssr")]
+                        let _ = (&sync_token, &sync_key);
+                    }
+                };
+                #[cfg(not(feature = "ssr"))]
+                {
+                    let tick = autosave.clone();
+                    if let Ok(handle) =
+                        set_interval_with_handle(tick, std::time::Duration::from_millis(100))
+                    {
+                        on_cleanup(move || handle.clear());
+                    }
+                }
                 view! {
                     {words.map(|w| view! { <p class="resenha-words">{w}</p> })}
                     <form on:submit=move |ev| {
                         ev.prevent_default();
-                        let (key, text) = text_draft.get_untracked();
-                        if key == submit_key { submit(action, json!({"text":text})); }
+                        let draft = text_draft.get_untracked();
+                        if draft.phase_id == submit_key { submit(action, json!({"text":draft.text})); }
                     }>
                         <label>"Sua resposta"
                             <textarea rows="4"
-                                prop:value=move || { let (key, text) = text_draft.get(); if key == draft_key { text } else { String::new() } }
+                                prop:value=move || { let draft = text_draft.get(); if draft.phase_id == draft_key { draft.text } else { String::new() } }
                                 on:input=move |ev| {
                                     let text = event_target_value(&ev).chars().take(max).collect::<String>();
-                                    text_draft.set((input_key.clone(), text));
+                                    let acknowledged = view.with_untracked(|v| v.as_ref().and_then(|v| v.game_private["draft"]["sequence"].as_u64()).unwrap_or(0));
+                                    text_draft.update(|draft| {
+                                        if draft.phase_id != input_key {
+                                            *draft = TextDraft { phase_id: input_key.clone(), ..TextDraft::default() };
+                                        }
+                                        draft.replace(text, acknowledged);
+                                    });
+                                    autosave();
                                 }
                             />
                         </label>
                         {connector.then(|| view! { <p class="resenha-connector">"porque..."</p> })}
                         <p class="meta">{move || {
-                            let (key, text) = text_draft.get();
-                            format!("{}/{max} caracteres", if key == count_key { text.chars().count() } else { 0 })
+                            let draft = text_draft.get();
+                            format!("{}/{max} caracteres", if draft.phase_id == count_key { draft.text.chars().count() } else { 0 })
+                        }}</p>
+                        <p class="meta" aria-live="polite">{move || {
+                            let local = text_draft.get();
+                            let acknowledged = view.with(|v| v.as_ref().and_then(|v| v.game_private["draft"]["sequence"].as_u64()).unwrap_or(0));
+                            if local.sequence == 0 {
+                                "Seu texto será enviado quando o tempo acabar."
+                            } else if acknowledged >= local.sequence {
+                                "Rascunho salvo. Envio automático ao fim do tempo."
+                            } else {
+                                "Salvando rascunho..."
+                            }
                         }}</p>
                         <button type="submit" disabled=move || busy.get()>"Confirmar resposta"</button>
                     </form>
@@ -534,7 +701,22 @@ mod tests {
         view.public.server_now_ms += 100;
         view.public.game_public["submitted"] = json!(1);
         assert!(same_panel(&initial, &view));
+        view.game_private["draft"] = json!({"sequence":1,"text":"começo"});
+        assert!(same_panel(&initial, &view));
         view.game_private["acted"] = json!(true);
         assert!(!same_panel(&initial, &view));
+    }
+
+    #[test]
+    fn draft_recovers_from_server_and_keeps_local_newer_text() {
+        let saved = json!({"draft":{"sequence":4,"text":"frase salva"}});
+        let mut local = TextDraft::restore("phase-1", &saved, TextDraft::default());
+        assert_eq!(local.text, "frase salva");
+        local.replace("edição local".into(), 4);
+        assert_eq!(local.sequence, 5);
+        assert_eq!(TextDraft::restore("phase-1", &saved, local.clone()), local);
+        let next = TextDraft::restore("phase-2", &json!({}), local);
+        assert_eq!(next.sequence, 0);
+        assert!(next.text.is_empty());
     }
 }

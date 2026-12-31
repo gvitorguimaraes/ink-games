@@ -27,7 +27,7 @@ O host joga como os demais. Mínimo de 3 e máximo de 16 jogadores, como Sócios
 | Valor do bônus de preferência | 1,00 | 0,00–10,00 |
 | Mínimo de votos elegíveis para bônus | 3 | 1–14 |
 
-O tempo de pergunta longa não pode ser inferior ao da curta. Configurações são alteráveis apenas no lobby, não durante uma partida. Mostrar estimativa máxima de duração no lobby conforme a quantidade de rodadas convencionais e especiais. O conteúdo textual e a estratégia de geração serão definidos depois, não fazem parte deste documento.
+O tempo de pergunta longa não pode ser inferior ao da curta. Configurações são alteráveis apenas no lobby, não durante uma partida. Mostrar estimativa máxima de duração no lobby conforme a quantidade de rodadas convencionais e especiais. O catálogo de perguntas foi aprovado pelo usuário e fica separado das regras do jogo.
 
 ## Sacola de eventos especiais
 
@@ -39,7 +39,7 @@ O tempo de pergunta longa não pode ser inferior ao da curta. Configurações s�
 ## Rodada convencional
 
 1. Sortear uma pergunta ainda não utilizada na sala. Todos recebem a mesma pergunta, com classificação curta ou longa que determina o cronômetro.
-2. Todos escrevem simultaneamente uma única resposta privada, não vazia, respeitando o limite de caracteres. Confirmar uma única vez, sem editar depois. Resposta em branco ou ausência após o prazo fica registrada como não respondida e não concorre.
+2. Todos escrevem simultaneamente uma única resposta privada, não vazia, respeitando o limite de caracteres. Durante a edição, o navegador sincroniza rascunhos com o servidor. Confirmar uma única vez, sem editar depois. Se o jogador não confirmar, o último rascunho recebido antes do prazo é submetido automaticamente, mesmo que a frase esteja incompleta. Rascunho vazio ou ausência de rascunho fica registrada como não respondida e não concorre. Pular descarta o rascunho.
 3. A fase termina quando todos os participantes responderem/pularem ou quando o cronômetro expirar. O host não pode encerrar a fase antecipadamente.
 4. Se houver menos de duas respostas válidas, encerrar a rodada sem pontuação, mostrar o motivo e avançar normalmente.
 5. Apresentar todas as respostas válidas em ordem embaralhada, anônimas, na TV e nos celulares. Há uma única votação coletiva, com uma janela de tempo para toda a rodada, independentemente do número de jogadores. Não há duelos sequenciais nem pareamento convencional.
@@ -74,6 +74,7 @@ Usar aritmética decimal de precisão fixa/determinística, com pelo menos quatr
 ## Cronômetros, reconexão e encerramento
 
 - O servidor é a autoridade do prazo, com fim da fase persistido; o celular e a TV exibem a contagem a partir desse prazo. Não confiar no cronômetro do navegador para aceitar ações ou avançar fases.
+- As três fases de escrita aceitam `resenha:draft` com texto e sequência crescente enquanto estiverem abertas. O rascunho é privado, persistido na transação da partida e recuperável após reconexão. Não consome a confirmação final nem conta como participação concluída. Uma sequência antiga não pode substituir uma nova. No vencimento, o servidor promove os rascunhos válidos dos jogadores que ainda não confirmaram/pularam. Não aceitar alterações após o prazo. Na abertura do Porque..., continuam obrigatórias as duas palavras; um rascunho incompleto que as contém concorre.
 - Transições automáticas por prazo acontecem mesmo sem qualquer requisição ou jogador conectado. Em reinício do servidor, retomar o estado persistido e processar prazos expirados sem duplicar pontuação ou consumir a sacola duas vezes.
 - Rejeitar ações repetidas, atrasadas, fora de fase, respostas inválidas e votos em colaboração própria. Serializar/atomizar as alterações de estado concorrentes na sala para impedir perda de respostas, votos e transições.
 - Desconexão temporária preserva sessão, resposta, voto e progresso. A contagem não pausa. Ao reconectar, o jogador recebe a projeção privada atual, podendo agir se a fase e o prazo ainda permitirem.
@@ -82,7 +83,7 @@ Usar aritmética decimal de precisão fixa/determinística, com pelo menos quatr
 
 ## Conteúdo e privacidade
 
-- As perguntas precisam carregar ao menos um identificador, texto e classificação curta/longa; pares de palavras devem ter identidade e texto. Banco de conteúdo, geração, curadoria e critérios de reuso definitivo ficam para a próxima especificação; até lá, usar exclusivamente conteúdo de teste original e não copiar perguntas de jogos comerciais.
+- As perguntas precisam carregar ao menos um identificador, texto e classificação curta/longa; pares de palavras devem ter identidade e texto. Usar as 100 perguntas aprovadas pelo usuário, com IDs estáveis, sem gerar variações automáticas. O gerenciamento de conteúdo no SQLite e a curadoria dos pares de palavras podem ser especificados posteriormente.
 - Payload público só inclui dados autorizados na fase atual; respostas, palavras, autoria, voto individual e estado futuro da sacola permanecem privados até o momento previsto. Cada cliente recebe apenas as informações necessárias para sua ação.
 - Celulares e TV integram-se ao casco visual InkGames. A TV é opcional; o celular permite jogar, votar, acompanhar a revelação e o placar.
 
@@ -95,7 +96,7 @@ Usar aritmética decimal de precisão fixa/determinística, com pelo menos quatr
 
 ## Implementação inicial
 
-- O crate `resenha` concentra configurações, motor, projeções e integração com `GameModule`. O registro da aplicação usa um catálogo provisório original de 96 perguntas (combinações de modelos e situações) e 24 pares de palavras, isolado em `demo.rs`. O banco definitivo deverá substituir a fonte injetada em `Resenha::new`; não misturar curadoria com a máquina de estados.
+- O crate `resenha` concentra configurações, motor, projeções e integração com `GameModule`. O registro da aplicação carrega, via `catalog.rs`, as 100 perguntas aprovadas (60 curtas, 40 longas) do arquivo `content/questions.tsv` e os 24 pares de palavras. O conteúdo é injetado em `Resenha::new`; não misturar curadoria com a máquina de estados.
 - O histórico de perguntas efetivamente apresentadas é persistido em `resenha_room_questions` na mesma transação em que a rodada começa. As perguntas futuras e a sacola ficam no estado privado persistido da partida; não são enviadas ao navegador. Se o catálogo não tiver perguntas inéditas suficientes, a partida é recusada antes de começar.
 - A unidade de pontuação é um milionésimo de ponto (`SCORE_SCALE = 1_000_000`). O servidor calcula e arredonda cada parcela usando divisão inteira determinística; a interface apresenta duas casas, ou seis quando a exibição de dois valores distintos aparentaria empate.
 - O lobby oferece os valores padrão e configurações avançadas recolhíveis, restauração dos padrões e estimativa máxima. Alterações devem ser salvas antes de iniciar; com os valores padrão basta iniciar.

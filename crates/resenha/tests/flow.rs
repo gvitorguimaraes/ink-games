@@ -11,7 +11,7 @@ use rand::{rngs::StdRng, SeedableRng};
 use resenha::{
     engine::{score, Question, RoundPlan, Stage, State, WordPair},
     module::Resenha,
-    Settings, ACTION_ANSWER, ACTION_CONTINUE, ACTION_SKIP, ACTION_VOTE, SCORE_SCALE,
+    Settings, ACTION_ANSWER, ACTION_CONTINUE, ACTION_DRAFT, ACTION_SKIP, ACTION_VOTE, SCORE_SCALE,
 };
 use serde_json::{json, Value};
 
@@ -493,4 +493,213 @@ fn all_rounds_advance_without_host_and_results_clear_deadline() {
         view.results.unwrap()["winners"].as_array().unwrap().len(),
         4
     );
+}
+
+#[test]
+fn drafts_stay_private_and_latest_partial_text_is_submitted_at_deadline() {
+    let f = fixture();
+    f.start();
+    let timer = f.view().timer.unwrap();
+    f.submit(0, ACTION_DRAFT, json!({"sequence":1,"text":"Primeiro"}))
+        .unwrap();
+    f.submit(
+        0,
+        ACTION_DRAFT,
+        json!({"sequence":3,"text":"A frase ainda não"}),
+    )
+    .unwrap();
+    // An older HTTP request arrives after the newer version.
+    f.submit(
+        0,
+        ACTION_DRAFT,
+        json!({"sequence":2,"text":"Versão antiga"}),
+    )
+    .unwrap();
+    f.submit(
+        1,
+        ACTION_DRAFT,
+        json!({"sequence":1,"text":"Outro rascunho incompleto"}),
+    )
+    .unwrap();
+    f.submit(
+        2,
+        ACTION_DRAFT,
+        json!({"sequence":1,"text":"Vai ser substituído"}),
+    )
+    .unwrap();
+    f.submit(2, ACTION_ANSWER, json!({"text":"Resposta confirmada"}))
+        .unwrap();
+    assert!(matches!(
+        f.submit(
+            2,
+            ACTION_DRAFT,
+            json!({"sequence":2,"text":"Não sobrescrever"})
+        ),
+        Err(CoreError::DuplicateAction)
+    ));
+    f.submit(3, ACTION_DRAFT, json!({"sequence":1,"text":"Apagado"}))
+        .unwrap();
+    f.submit(3, ACTION_DRAFT, json!({"sequence":2,"text":""}))
+        .unwrap();
+    let current = f.view();
+    assert_eq!(current.timer.as_ref(), Some(&timer));
+    assert_eq!(current.game_public["submitted"], 1);
+    assert_eq!(current.game_public["stage"], "answer");
+    assert!(!current
+        .game_public
+        .to_string()
+        .contains("A frase ainda não"));
+    assert!(f
+        .platform
+        .player_view(&f.tokens[1])
+        .unwrap()
+        .game_private
+        .to_string()
+        .find("A frase ainda não")
+        .is_none());
+
+    // SQLite reopening and reconnect restore the last acknowledged draft.
+    f.platform.disconnect(&f.tokens[0]).unwrap();
+    let reopened = open(&f.path, f.clock.clone());
+    reopened.reconnect(&f.tokens[0]).unwrap();
+    let recovered = reopened.player_view(&f.tokens[0]).unwrap();
+    assert_eq!(
+        recovered.game_private["draft"],
+        json!({"sequence":3,"text":"A frase ainda não"})
+    );
+    assert_eq!(recovered.public.timer, Some(timer.clone()));
+
+    f.clock.store(timer.deadline_at_ms, Ordering::SeqCst);
+    assert!(matches!(
+        reopened.submit_action(
+            &f.tokens[0],
+            ACTION_DRAFT,
+            &json!({"_phase_id":timer.id,"sequence":4,"text":"Atrasado"})
+        ),
+        Err(CoreError::DeadlineExpired)
+    ));
+    let advanced = reopened.advance_due().unwrap();
+    assert!(advanced.errors.is_empty());
+    assert_eq!(advanced.mutations.len(), 1);
+    let voting = f.view();
+    assert_eq!(voting.game_public["stage"], "vote");
+    let texts: std::collections::BTreeSet<_> = voting.game_public["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "A frase ainda não",
+            "Outro rascunho incompleto",
+            "Resposta confirmada"
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert!(reopened.player_view(&f.tokens[0]).unwrap().game_private["draft"].is_null());
+    assert!(reopened.advance_due().unwrap().mutations.is_empty());
+}
+
+#[test]
+fn skip_and_empty_drafts_do_not_compete_and_do_not_advance_early() {
+    let mut rng = StdRng::seed_from_u64(83);
+    let mut s = state(4, normal(), &mut rng);
+    for id in ["p0", "p1", "p2", "p3"] {
+        s.apply(
+            id,
+            ACTION_DRAFT,
+            &json!({"sequence":1,"text":"Rascunho"}),
+            &mut rng,
+        )
+        .unwrap();
+    }
+    assert_eq!(s.stage, Stage::Answer);
+    assert_eq!(s.public()["submitted"], 0);
+    s.apply("p0", ACTION_SKIP, &json!({}), &mut rng).unwrap();
+    s.apply(
+        "p1",
+        ACTION_DRAFT,
+        &json!({"sequence":2,"text":"   "}),
+        &mut rng,
+    )
+    .unwrap();
+    assert!(s
+        .apply(
+            "p1",
+            ACTION_DRAFT,
+            &json!({"sequence":3,"text":"a".repeat(301)}),
+            &mut rng
+        )
+        .is_err());
+    s.advance(&mut rng).unwrap();
+    assert_eq!(s.stage, Stage::Vote);
+    assert_eq!(s.entries.len(), 2);
+    assert!(s.openings["p0"].is_none());
+    assert!(s.openings["p1"].is_none());
+    assert!(s.drafts.is_empty());
+}
+
+#[test]
+fn special_writing_autosaves_each_part_without_leaking_to_next_writer() {
+    let mut rng = StdRng::seed_from_u64(91);
+    let mut s = state(4, Settings::default(), &mut rng);
+    while s.stage != Stage::BecauseStart {
+        s.advance(&mut rng).unwrap();
+    }
+    let ids = s.players.clone();
+    for (i, id) in ids.iter().enumerate() {
+        let words = s.private(id)["words"].as_array().unwrap().clone();
+        let text = if i == 0 {
+            "Faltaram as palavras".into()
+        } else {
+            format!(
+                "{} {} estava",
+                words[0].as_str().unwrap(),
+                words[1].as_str().unwrap()
+            )
+        };
+        s.apply(
+            id,
+            ACTION_DRAFT,
+            &json!({"sequence":1,"text":text}),
+            &mut rng,
+        )
+        .unwrap();
+    }
+    assert_eq!(s.stage, Stage::BecauseStart);
+    s.advance(&mut rng).unwrap();
+    assert_eq!(s.stage, Stage::BecauseContinuation);
+    assert!(s.openings[&ids[0]].is_none());
+    assert!(s.drafts.is_empty());
+    for id in &ids {
+        assert!(s.private(id)["draft"].is_null());
+        assert!(s.private(id)["own_text"].is_null());
+        s.apply(
+            id,
+            ACTION_DRAFT,
+            &json!({"sequence":1,"text":"a situação era"}),
+            &mut rng,
+        )
+        .unwrap();
+    }
+    s.advance(&mut rng).unwrap();
+    assert_eq!(s.stage, Stage::Vote);
+    assert_eq!(s.entries.len(), 3);
+    assert!(s
+        .entries
+        .iter()
+        .all(|e| e.text.ends_with(" porque a situação era")));
+    assert!(s.drafts.is_empty());
+}
+
+#[test]
+fn old_persisted_states_can_be_read_without_drafts() {
+    let mut rng = StdRng::seed_from_u64(29);
+    let mut saved = serde_json::to_value(state(3, normal(), &mut rng)).unwrap();
+    saved.as_object_mut().unwrap().remove("drafts");
+    let restored: State = serde_json::from_value(saved).unwrap();
+    assert!(restored.drafts.is_empty());
 }

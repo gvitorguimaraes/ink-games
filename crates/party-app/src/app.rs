@@ -20,7 +20,8 @@ use crate::games::amigos_ui::{
     REVEAL_HOLD_MS,
 };
 use crate::games::resenha_ui::{
-    is_resenha, same_panel, ResenhaHostActions, ResenhaLobbyHost, ResenhaPlayer, ResenhaScreen,
+    is_resenha, same_panel, same_screen, ResenhaHostActions, ResenhaLobbyHost, ResenhaPlayer,
+    ResenhaScreen, TextDraft,
 };
 #[cfg(not(feature = "ssr"))]
 use crate::session::ws_url;
@@ -273,7 +274,7 @@ fn PlayerRoom() -> impl IntoView {
     let token = RwSignal::new(Option::<String>::None);
     let reveal_unlocked = RwSignal::new(Option::<i64>::None);
     let reveal_armed = RwSignal::new(Option::<i64>::None);
-    let resenha_text = RwSignal::new((String::new(), String::new()));
+    let resenha_text = RwSignal::new(TextDraft::default());
     let resenha_settings = RwSignal::new(None::<resenha::Settings>);
     let standings_open = RwSignal::new(false);
     let scored_open = RwSignal::new(false);
@@ -409,7 +410,7 @@ fn PlayerPanel(
     error: RwSignal<Option<String>>,
     view: RwSignal<Option<PlayerView>>,
     hold_reveal: bool,
-    resenha_text: RwSignal<(String, String)>,
+    resenha_text: RwSignal<TextDraft>,
     resenha_settings: RwSignal<Option<resenha::Settings>>,
     standings_open: RwSignal<bool>,
     scored_open: RwSignal<bool>,
@@ -632,7 +633,7 @@ fn ResultsRoom() -> impl IntoView {
     let view = RwSignal::new(Option::<PlayerView>::None);
     let error = RwSignal::new(Option::<String>::None);
     let token = RwSignal::new(Option::<String>::None);
-    let resenha_text = RwSignal::new((String::new(), String::new()));
+    let resenha_text = RwSignal::new(TextDraft::default());
 
     Effect::new(move |_| {
         let code = params.read().get("code").unwrap_or_default();
@@ -720,6 +721,15 @@ fn GameScreen() -> impl IntoView {
     let error = RwSignal::new(Option::<String>::None);
     let reveal_unlocked = RwSignal::new(Option::<i64>::None);
     let reveal_armed = RwSignal::new(Option::<i64>::None);
+    let screen_view = Memo::new(move |previous: Option<&Option<PublicView>>| {
+        let next = view.get();
+        if let (Some(Some(old)), Some(new)) = (previous, next.as_ref()) {
+            if is_resenha(&new.game.id) && same_screen(old, new) {
+                return Some(old.clone());
+            }
+        }
+        next
+    });
 
     Effect::new(move |_| {
         let code = params.read().get("code").unwrap_or_default();
@@ -763,7 +773,7 @@ fn GameScreen() -> impl IntoView {
 
     view! {
         <section class="screen">
-            {move || match view.get() {
+            {move || match screen_view.get() {
                 None => view! { <p>"Carregando tela compartilhada..."</p> }.into_any(),
                 Some(current) => {
                     if is_resenha(&current.game.id) {

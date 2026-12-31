@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 use crate::{
     engine::{Question, RoundPlan, State, WordPair},
-    Settings, ACTION_ANSWER, ACTION_CONTINUE, ACTION_SKIP, ACTION_VOTE, GAME_ID, GAME_NAME,
-    GAME_PATH, MAX_PLAYERS, MIN_PLAYERS,
+    Settings, ACTION_ANSWER, ACTION_CONTINUE, ACTION_DRAFT, ACTION_SKIP, ACTION_VOTE, GAME_ID,
+    GAME_NAME, GAME_PATH, MAX_PLAYERS, MIN_PLAYERS,
 };
 
 /// The initial content catalog is injected. This keeps content generation and
@@ -121,7 +121,9 @@ impl GameModule for Resenha {
         )?;
         // Answer and skip (or vote and skip) share the same once-only key.
         // The core scopes this key to the persisted phase ID.
-        ctx.consume_once("participation")?;
+        if ctx.action_id != ACTION_DRAFT {
+            ctx.consume_once("participation")?;
+        }
         *ctx.match_state = serde_json::to_value(state)?;
         Ok(result)
     }
@@ -183,6 +185,7 @@ impl GameModule for Resenha {
                 id: id.into(),
                 label: match id {
                     ACTION_ANSWER => "Enviar resposta",
+                    ACTION_DRAFT => "Salvar rascunho",
                     ACTION_CONTINUE => "Enviar continuação",
                     ACTION_VOTE => "Votar",
                     ACTION_SKIP => "Pular",

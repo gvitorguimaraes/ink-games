@@ -5,7 +5,9 @@ use rand::{seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{Settings, ACTION_ANSWER, ACTION_CONTINUE, ACTION_SKIP, ACTION_VOTE, SCORE_SCALE};
+use crate::{
+    Settings, ACTION_ANSWER, ACTION_CONTINUE, ACTION_DRAFT, ACTION_SKIP, ACTION_VOTE, SCORE_SCALE,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Question {
@@ -48,6 +50,14 @@ pub struct Entry {
     pub points_per_author: i64,
 }
 
+/// A replaceable, private draft for the current writing phase. Sequence
+/// numbers prevent delayed requests from overwriting newer text.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Draft {
+    pub sequence: u64,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
     pub settings: Settings,
@@ -58,6 +68,8 @@ pub struct State {
     pub stage: Stage,
     pub openings: BTreeMap<String, Option<String>>,
     pub continuations: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub drafts: BTreeMap<String, Draft>,
     // Maps each continuation writer to the original writer.
     pub circle: BTreeMap<String, String>,
     pub entries: Vec<Entry>,
@@ -140,6 +152,7 @@ impl State {
             stage: Stage::Answer,
             openings: BTreeMap::new(),
             continuations: BTreeMap::new(),
+            drafts: BTreeMap::new(),
             circle: BTreeMap::new(),
             entries: vec![],
             votes: BTreeMap::new(),
@@ -157,6 +170,7 @@ impl State {
         };
         self.openings.clear();
         self.continuations.clear();
+        self.drafts.clear();
         self.circle.clear();
         self.entries.clear();
         self.votes.clear();
@@ -211,10 +225,10 @@ impl State {
         }
         match self.stage {
             Stage::Answer | Stage::BecauseStart if !self.openings.contains_key(player) => {
-                vec![ACTION_ANSWER, ACTION_SKIP]
+                vec![ACTION_ANSWER, ACTION_DRAFT, ACTION_SKIP]
             }
             Stage::BecauseContinuation if !self.continuations.contains_key(player) => {
-                vec![ACTION_CONTINUE, ACTION_SKIP]
+                vec![ACTION_CONTINUE, ACTION_DRAFT, ACTION_SKIP]
             }
             Stage::Vote if self.can_vote(player) && !self.votes.contains_key(player) => {
                 vec![ACTION_VOTE, ACTION_SKIP]
@@ -243,6 +257,9 @@ impl State {
                 CoreError::WrongPhase
             });
         }
+        if action == ACTION_DRAFT {
+            return self.save_draft(player, payload);
+        }
         let skip = action == ACTION_SKIP;
         match self.stage {
             Stage::Answer | Stage::BecauseStart | Stage::BecauseContinuation => {
@@ -252,32 +269,8 @@ impl State {
                     let text = payload
                         .get("text")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| CoreError::Game("texto obrigatório".into()))?
-                        .trim();
-                    if text.is_empty() || text.chars().count() > self.settings.max_chars as usize {
-                        return Err(CoreError::Game("resposta vazia ou acima do limite".into()));
-                    }
-                    let text = if self.stage == Stage::BecauseStart {
-                        strip_connector(text)
-                    } else {
-                        text.to_owned()
-                    };
-                    if self.stage == Stage::BecauseStart {
-                        let words = self.words_for(player).ok_or(CoreError::WrongPhase)?;
-                        let tokens: BTreeSet<_> = text
-                            .split(|c: char| !c.is_alphanumeric())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_lowercase)
-                            .collect();
-                        if !words
-                            .words
-                            .iter()
-                            .all(|w| tokens.contains(&w.to_lowercase()))
-                        {
-                            return Err(CoreError::Game("use as duas palavras recebidas".into()));
-                        }
-                    }
-                    Some(text)
+                        .ok_or_else(|| CoreError::Game("texto obrigatório".into()))?;
+                    Some(self.validate_response(player, text)?)
                 };
                 let target = if self.stage == Stage::BecauseContinuation {
                     &mut self.continuations
@@ -285,6 +278,8 @@ impl State {
                     &mut self.openings
                 };
                 target.insert(player.into(), text);
+                // Explicit confirmation or skip wins over any autosaved draft.
+                self.drafts.remove(player);
                 if target.len() == self.players.len() {
                     return self.advance(rng);
                 }
@@ -321,11 +316,70 @@ impl State {
         Ok(GameActionResult::Continue)
     }
 
+    fn save_draft(&mut self, player: &str, payload: &Value) -> Result<GameActionResult, CoreError> {
+        let sequence = payload
+            .get("sequence")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| CoreError::Game("versão do rascunho inválida".into()))?;
+        let text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::Game("texto obrigatório".into()))?;
+        // Empty drafts are meaningful: the player may have erased the answer.
+        // Special-round words are checked only when confirming/finalizing.
+        if text.chars().count() > self.settings.max_chars as usize {
+            return Err(CoreError::Game("rascunho acima do limite".into()));
+        }
+        if self
+            .drafts
+            .get(player)
+            .is_none_or(|old| sequence > old.sequence)
+        {
+            self.drafts.insert(
+                player.to_owned(),
+                Draft {
+                    sequence,
+                    text: text.to_owned(),
+                },
+            );
+        }
+        Ok(GameActionResult::Continue)
+    }
+
+    fn validate_response(&self, player: &str, text: &str) -> Result<String, CoreError> {
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > self.settings.max_chars as usize {
+            return Err(CoreError::Game("resposta vazia ou acima do limite".into()));
+        }
+        let text = if self.stage == Stage::BecauseStart {
+            strip_connector(text)
+        } else {
+            text.to_owned()
+        };
+        if self.stage == Stage::BecauseStart {
+            let words = self.words_for(player).ok_or(CoreError::WrongPhase)?;
+            let tokens: BTreeSet<_> = text
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            if !words
+                .words
+                .iter()
+                .all(|w| tokens.contains(&w.to_lowercase()))
+            {
+                return Err(CoreError::Game("use as duas palavras recebidas".into()));
+            }
+        }
+        Ok(text)
+    }
+
     /// Called only by the server, either when everybody has acted or at a deadline.
     pub fn advance(&mut self, rng: &mut impl Rng) -> Result<GameActionResult, CoreError> {
         match self.stage {
             Stage::Answer => {
-                self.fill_openings();
+                self.finish_writing();
                 self.entries = self
                     .openings
                     .iter()
@@ -336,7 +390,7 @@ impl State {
                 self.begin_voting(rng);
             }
             Stage::BecauseStart => {
-                self.fill_openings();
+                self.finish_writing();
                 let mut ring = self.players.clone();
                 ring.shuffle(rng);
                 self.circle = (0..ring.len())
@@ -345,9 +399,7 @@ impl State {
                 self.stage = Stage::BecauseContinuation;
             }
             Stage::BecauseContinuation => {
-                for id in &self.players {
-                    self.continuations.entry(id.clone()).or_insert(None);
-                }
+                self.finish_writing();
                 self.entries = self
                     .circle
                     .iter()
@@ -382,9 +434,20 @@ impl State {
         Ok(GameActionResult::Continue)
     }
 
-    fn fill_openings(&mut self) {
+    fn finish_writing(&mut self) {
+        // Promote the latest valid draft of each unconfirmed player at the
+        // server deadline. Never overwrite a manually confirmed answer/skip.
+        let drafts = std::mem::take(&mut self.drafts);
         for id in &self.players {
-            self.openings.entry(id.clone()).or_insert(None);
+            let text = drafts
+                .get(id)
+                .and_then(|draft| self.validate_response(id, &draft.text).ok());
+            let target = if self.stage == Stage::BecauseContinuation {
+                &mut self.continuations
+            } else {
+                &mut self.openings
+            };
+            target.entry(id.clone()).or_insert(text);
         }
     }
 
@@ -481,6 +544,7 @@ impl State {
         json!({
             "words": self.words_for(player).map(|p| &p.words),
             "acted": acted, "own_text": own_text,
+            "draft": self.drafts.get(player),
             "eligible_entry_ids": if self.stage == Stage::Vote {
                 self.eligible_entries(player).iter().map(|e| &e.id).collect::<Vec<_>>()
             } else { vec![] },

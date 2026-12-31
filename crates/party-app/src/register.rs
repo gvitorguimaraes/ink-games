@@ -35,6 +35,6 @@ pub fn game_modules(
     let store = game.store();
     let mut games = GameRegistry::new();
     games.register(Arc::new(game));
-    games.register(Arc::new(resenha::demo::preview_module()));
+    games.register(Arc::new(resenha::catalog::catalog_module()));
     (games, store)
 }
